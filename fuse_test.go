@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"testing"
 	"time"
 
@@ -65,6 +66,25 @@ func TestFilesystem(t *testing.T) {
 		}
 	}
 
+	dirContains := func(dir string, wantNames ...string) checker {
+		return func(t testEnv) error {
+			ents, err := os.ReadDir(filepath.Join(t.mnt, dir))
+			if err != nil {
+				return err
+			}
+			var got []string
+			for _, ent := range ents {
+				got = append(got, ent.Name())
+			}
+			for _, want := range wantNames {
+				if !slices.Contains(got, want) {
+					return fmt.Errorf("directory %q is missing entry %q; got %v", dir, want, got)
+				}
+			}
+			return nil
+		}
+	}
+
 	tests := []struct {
 		name   string
 		checks []checker
@@ -93,6 +113,21 @@ func TestFilesystem(t *testing.T) {
 					"cache/download/go4.org/mem/@v/v0.0.0-20240501181205-ae6ca9944745.mod",
 					"module go4.org/mem\n\ngo 1.14\n",
 				),
+			},
+		},
+		{
+			// Tools such as goimports walk the GOMODCACHE tree looking for
+			// packages, so directories above a module's zip root must list
+			// the modules known so far.
+			name: "readdir-lists-known-modules",
+			checks: []checker{
+				dirContains("", "cache"),
+				fileSize(
+					"go4.org/mem@v0.0.0-20240501181205-ae6ca9944745/mem.go",
+					12195,
+				),
+				dirContains("", "cache", "go4.org"),
+				dirContains("go4.org", "mem@v0.0.0-20240501181205-ae6ca9944745"),
 			},
 		},
 		{

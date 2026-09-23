@@ -16,6 +16,7 @@ import (
 	"io"
 	"iter"
 	"log"
+	"maps"
 	"net"
 	"net/http"
 	"net/netip"
@@ -95,6 +96,17 @@ type FS struct {
 	zipRootCache   map[store.ModuleVersion]modHandleCacheEntry
 	modVerHash     map[modVerHash]store.ModuleVersion // nil until first used
 	pathHashTarget map[pathHash]handleTarget          // nil until first used
+
+	// knownDirs maps a slash-separated directory path outside of any
+	// module's zip contents (such as "" for the root, "github.com", or
+	// "github.com/dblohm7") to the set of subdirectory names known to exist
+	// within it (such as "wingoes@v0.0.0-20260526185140-fb298caac7ca").
+	// It is derived from the module versions known to the store and is
+	// used to answer directory listings, which would otherwise be empty
+	// because gomodfs can't enumerate every module that exists.
+	// It is nil until first used, and is populated at the same time as
+	// modVerHash and pathHashTarget.
+	knownDirs map[string]map[string]bool
 
 	statusCache *statusMeta
 
@@ -839,6 +851,7 @@ func (fs *FS) initHandleMapsLocked() error {
 
 	fs.modVerHash = make(map[modVerHash]store.ModuleVersion)
 	fs.pathHashTarget = make(map[pathHash]handleTarget)
+	fs.knownDirs = make(map[string]map[string]bool)
 
 	for _, mv := range mvs {
 		fs.modVerHash[hashModVersion(mv)] = mv
@@ -893,9 +906,65 @@ func (fs *FS) addModuleVersionPathsLocked(mv store.ModuleVersion) {
 	path, err := modVerZipPrefix(mv)
 	if err == nil {
 		fs.addParentPathsLocked(path)
+		if _, isTSGo := isTSGoModule(mv); !isTSGo {
+			// Make the module's zip root directory show up in directory
+			// listings of its parents, like a real GOMODCACHE that had
+			// downloaded this module. The Tailscale Go toolchain is
+			// excluded: it's not part of the GOMODCACHE layout, and
+			// listing it would make tools that walk the module cache
+			// (such as goimports) descend into an entire GOROOT.
+			fs.addKnownDirLocked(path)
+		}
 	} else {
 		fs.logf("failed to get modVerZipPrefix for %v: %v", mv, err)
 	}
+}
+
+// addKnownDirLocked records that the directory dir (a slash-separated path
+// such as "github.com/dblohm7/wingoes@v0.0.0-20260526185140-fb298caac7ca")
+// exists, adding it and each of its parents to their parent's set of
+// known subdirectories.
+//
+// fs.mu must be held and fs.knownDirs must be initialized.
+func (fs *FS) addKnownDirLocked(dir string) {
+	for dir != "" && dir != "." {
+		parent := path.Dir(dir)
+		if parent == "." {
+			parent = ""
+		}
+		children, ok := fs.knownDirs[parent]
+		if !ok {
+			children = make(map[string]bool)
+			fs.knownDirs[parent] = children
+		}
+		base := path.Base(dir)
+		if children[base] {
+			// If this directory is already known, so are all its parents.
+			return
+		}
+		children[base] = true
+		dir = parent
+	}
+}
+
+// knownSubdirs returns the sorted names of the subdirectories known to exist
+// within the directory dir, a slash-separated path relative to the filesystem
+// root, where "" means the root itself.
+//
+// Only directories outside of any module's zip contents (such as "github.com"
+// or "github.com/dblohm7") have known subdirectories, and only for module
+// versions that are in the store or have been fetched by this process. A
+// caller looking up a specific module version that's not listed can still
+// find it; the listing is just what a real GOMODCACHE would show after
+// downloading those modules.
+func (fs *FS) knownSubdirs(dir string) []string {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	if err := fs.initHandleMapsLocked(); err != nil {
+		fs.logf("initHandleMapsLocked error: %v", err)
+		return nil
+	}
+	return slices.Sorted(maps.Keys(fs.knownDirs[dir]))
 }
 
 func (fs *FS) addParentPathsLocked(s string) {

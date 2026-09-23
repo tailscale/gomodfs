@@ -218,12 +218,21 @@ func (pfs *fspFS) Stat(name string) (fi os.FileInfo, retErr error) {
 	return fi, nil
 }
 
-var rootDir gofs.File = &dirWithEnts{
-	fi: rootStat,
-	ents: []os.FileInfo{
+// rootDir returns the root directory, listing its well-known files along with
+// the module path directories known so far (see [FS.knownSubdirs]).
+func (pfs *fspFS) rootDir() gofs.File {
+	ents := []os.FileInfo{
 		helloStat,
 		statusStat,
-	},
+		dirFileInfo{baseName: "cache"},
+	}
+	for _, name := range pfs.fs.knownSubdirs("") {
+		ents = append(ents, dirFileInfo{baseName: name})
+	}
+	return &dirWithEnts{
+		fi:   rootStat,
+		ents: ents,
+	}
 }
 
 func (pfs *fspFS) OpenFile(name string, flag int, perm os.FileMode) (retFile gofs.File, retErr error) {
@@ -239,7 +248,7 @@ func (pfs *fspFS) OpenFile(name string, flag int, perm os.FileMode) (retFile gof
 	}
 
 	if name == "" {
-		return rootDir, nil
+		return pfs.rootDir(), nil
 	}
 	if name == "gomodfs hello.txt" {
 		return newFWPFileFromContents(name, []byte(helloMsg)), nil
@@ -310,7 +319,7 @@ func (pfs *fspFS) OpenFile(name string, flag int, perm os.FileMode) (retFile gof
 
 	if !dp.InZip {
 		d.fs.Stats.StartSpan("fsp.OpenFile-not-zip").End(nil)
-		return &emptyDir{fs: d.fs, baseName: base}, nil
+		return newOutsideZipDir(d.fs, name), nil
 	}
 
 	mh, err := d.fs.getZipRoot(ctx, dp.ModVersion)

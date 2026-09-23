@@ -154,11 +154,11 @@ func (b billyFS) ReadDir(path string) ([]os.FileInfo, error) {
 	switch path {
 	case "":
 		m := b.h.statusFile()
-		return []os.FileInfo{
+		return b.appendKnownSubdirs([]os.FileInfo{
 			m.fi,
 			dirFileInfo{baseName: "cache"},
 			openSetFile,
-		}, nil
+		}, path), nil
 	case "cache":
 		return []os.FileInfo{
 			dirFileInfo{baseName: "download"},
@@ -171,9 +171,9 @@ func (b billyFS) ReadDir(path string) ([]os.FileInfo, error) {
 		return nil, os.ErrNotExist
 	}
 	if !mp.InZip {
-		return []os.FileInfo{
+		return b.appendKnownSubdirs([]os.FileInfo{
 			openSetFile,
-		}, nil
+		}, path), nil
 	}
 
 	ctx := context.TODO()
@@ -200,6 +200,16 @@ func (b billyFS) ReadDir(path string) ([]os.FileInfo, error) {
 	}
 
 	return ret, nil
+}
+
+// appendKnownSubdirs appends to fis a directory entry for each subdirectory
+// known to exist within the directory dir (see [FS.knownSubdirs]) and returns
+// the result.
+func (b billyFS) appendKnownSubdirs(fis []os.FileInfo, dir string) []os.FileInfo {
+	for _, name := range b.fs.knownSubdirs(dir) {
+		fis = append(fis, dirFileInfo{baseName: name})
+	}
+	return fis
 }
 
 func (b billyFS) Lstat(filename string) (os.FileInfo, error) {

@@ -71,7 +71,31 @@ func (s *moduleNameNode) OnAdd(ctx context.Context) {
 }
 
 // Node types should implement some file system operations, eg. Lookup
-var _ = (fs.NodeLookuper)((*moduleNameNode)(nil))
+var (
+	_ = (fs.NodeLookuper)((*moduleNameNode)(nil))
+	_ = (fs.NodeReaddirer)((*moduleNameNode)(nil))
+)
+
+// Readdir lists the directory's known contents.
+//
+// Directories outside of a module's zip contents are unbounded in principle
+// (Lookup accepts any module path), so the listing contains only the module
+// versions known so far (see [FS.knownSubdirs]), matching what a real
+// GOMODCACHE would contain after downloading those modules. Tools such as
+// goimports walk the module cache and would otherwise see an empty tree.
+func (n *moduleNameNode) Readdir(ctx context.Context) (fs.DirStream, syscall.Errno) {
+	var ents []fuse.DirEntry
+	if len(n.paths) == 0 {
+		ents = append(ents,
+			fuse.DirEntry{Name: "cache", Mode: fuse.S_IFDIR},
+			fuse.DirEntry{Name: statusFile, Mode: fuse.S_IFREG},
+		)
+	}
+	for _, name := range n.fs.knownSubdirs(strings.Join(n.paths, "/")) {
+		ents = append(ents, fuse.DirEntry{Name: name, Mode: fuse.S_IFDIR})
+	}
+	return &dirStream{ents: ents}, 0
+}
 
 func setLongTTL(out *fuse.EntryOut) {
 	out.AttrValid = 86400

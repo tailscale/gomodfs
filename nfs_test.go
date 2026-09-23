@@ -472,3 +472,63 @@ func ensureHandle(t testing.TB) string {
 	}
 	return handlePath
 }
+
+// wantReadDir checks that the NFS ReadDir of dir returns exactly the entries
+// named in want, in any order.
+func wantReadDir(t *testing.T, nh *NFSHandler, dir string, want []string) {
+	t.Helper()
+	fis, err := nh.billyFS().ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir(%q): %v", dir, err)
+	}
+	var got []string
+	for _, fi := range fis {
+		got = append(got, fi.Name())
+	}
+	slices.Sort(got)
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Errorf("ReadDir(%q) = %v; want %v", dir, got, want)
+	}
+}
+
+// TestNFSReadDir tests that directories outside of a module's zip contents
+// list the module versions known so far, as goimports and other tools that
+// walk the GOMODCACHE need to find them.
+func TestNFSReadDir(t *testing.T) {
+	gitCacheDir := testGitDir(t)
+	h1 := testNFSHandler(t, gitCacheDir)
+
+	const (
+		azcore  = "github.com/!azure/azure-sdk-for-go/sdk/azcore@v1.11.0"
+		go4mem  = "go4.org/mem@v0.0.0-20240501181205-ae6ca9944745"
+		go4root = "go4.org@v0.0.0-20230225012048-214862532bf5"
+	)
+
+	// Nothing's been fetched yet, so nothing's listed.
+	wantReadDir(t, h1, "", []string{statusFile, "cache", openSetFile.Name()})
+	wantReadDir(t, h1, "cache", []string{"download", openSetFile.Name()})
+	wantReadDir(t, h1, "github.com", []string{openSetFile.Name()})
+
+	// Fault stuff in.
+	wantRegSize(t, h1, go4mem+"/LICENSE", 11358)
+	wantRegSize(t, h1, go4root+"/media/heif/heif.go", 7434)
+	wantRegSize(t, h1, azcore+"/arm/runtime/policy_trace_namespace_test.go", 3215)
+	wantRegSize(t, h1, "tsgo-linux-amd64/1cd3bf1a6eaf559aa8c00e749289559c884cef09/bin/gofmt", 49)
+
+	// The Tailscale Go toolchain is intentionally not listed at the root.
+	wantReadDir(t, h1, "", []string{statusFile, "cache", openSetFile.Name(), "github.com", "go4.org", go4root})
+	wantReadDir(t, h1, "go4.org", []string{openSetFile.Name(), "mem@v0.0.0-20240501181205-ae6ca9944745"})
+	wantReadDir(t, h1, "github.com", []string{openSetFile.Name(), "!azure"})
+	wantReadDir(t, h1, "github.com/!azure", []string{openSetFile.Name(), "azure-sdk-for-go"})
+	wantReadDir(t, h1, "github.com/!azure/azure-sdk-for-go", []string{openSetFile.Name(), "sdk"})
+	wantReadDir(t, h1, "github.com/!azure/azure-sdk-for-go/sdk", []string{openSetFile.Name(), "azcore@v1.11.0"})
+	wantReadDir(t, h1, "github.com/nothing-here", []string{openSetFile.Name()})
+	wantReadDir(t, h1, "tsgo-linux-amd64", []string{openSetFile.Name()})
+
+	// A new FS on the same store (simulating a restart) should list what's
+	// in the store, not just what it's fetched itself.
+	h2 := testNFSHandler(t, gitCacheDir)
+	wantReadDir(t, h2, "", []string{statusFile, "cache", openSetFile.Name(), "github.com", "go4.org", go4root})
+	wantReadDir(t, h2, "github.com/!azure/azure-sdk-for-go/sdk", []string{openSetFile.Name(), "azcore@v1.11.0"})
+}

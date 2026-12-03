@@ -50,7 +50,14 @@ type Storage struct {
 	pendReq             []objRequest
 	penReqArray         [16]objRequest // slice backing array upon reset to length 0
 	catFileBatchRunning bool
+
+	// catFileIdle is how long the cat-file --batch process waits for a
+	// request before exiting, or zero for defaultCatFileIdle.
+	catFileIdle time.Duration
 }
+
+// defaultCatFileIdle is the default of Storage.catFileIdle.
+const defaultCatFileIdle = 10 * time.Second
 
 // objRef is a git hash to a commit, tree, blob, etc.
 type objRef [sha1.Size]byte
@@ -132,11 +139,24 @@ func (d *Storage) startRequest(req objRequest) {
 	}
 }
 
-func (d *Storage) noteCatFileBatchDone(err error) {
+// noteCatFileBatchDone is called when the cat-file --batch process has
+// exited, from being idle or from an error, or failed to start, per started.
+// If requests came in meanwhile, it starts a new one for them, unless this one
+// failed to start, in which case it fails them with err rather than retrying
+// in a loop. Otherwise it lets the next request start one.
+func (d *Storage) noteCatFileBatchDone(err error, started bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	if len(d.pendReq) == 0 {
+	if !started && len(d.pendReq) > 0 {
+		for _, req := range d.pendReq {
+			req.res <- objResponse{err: err}
+		}
+		d.pendReq = d.penReqArray[:0]
+		d.catFileBatchRunning = false
+		return
+	}
+	if len(d.pendReq) > 0 {
 		go d.runCatFileBatch()
 		select {
 		case d.wake <- true:
@@ -149,12 +169,13 @@ func (d *Storage) noteCatFileBatchDone(err error) {
 
 func (d *Storage) runCatFileBatch() (err error) {
 	sp := d.Stats.StartSpan("gitstore.cat-file-batch")
+	started := false
 	defer func() {
 		sp.End(err)
 		if err != nil {
 			log.Printf("gitstore: error running cat-file batch: %v", err)
 		}
-		d.noteCatFileBatchDone(err)
+		d.noteCatFileBatchDone(err, started)
 	}()
 	cmd := d.git("cat-file", "--batch")
 	stdin, err := cmd.StdinPipe()
@@ -168,6 +189,7 @@ func (d *Storage) runCatFileBatch() (err error) {
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("error starting cat-file batch: %w", err)
 	}
+	started = true
 
 	var shutdownFunc func()
 	defer func() {
@@ -181,7 +203,11 @@ func (d *Storage) runCatFileBatch() (err error) {
 
 	br := bufio.NewReader(stdout)
 	for {
-		req, ok := d.takePendingRequest(10 * time.Second)
+		idle := d.catFileIdle
+		if idle == 0 {
+			idle = defaultCatFileIdle
+		}
+		req, ok := d.takePendingRequest(idle)
 		if !ok {
 			return nil
 		}

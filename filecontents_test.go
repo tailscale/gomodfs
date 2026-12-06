@@ -46,16 +46,16 @@ func TestGetFileContentsCache(t *testing.T) {
 
 	read := func(path string) []byte {
 		t.Helper()
-		got, err := fs.getFileContents(ctx, mv, mh, path)
+		got, err := fs.GetFileContents(ctx, mv, mh, path)
 		if err != nil {
-			t.Fatalf("getFileContents(%q): %v", path, err)
+			t.Fatalf("GetFileContents(%q): %v", path, err)
 		}
 		want, err := gs.GetFile(ctx, mh, path)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if !bytes.Equal(got, want) {
-			t.Fatalf("getFileContents(%q) = %q; want %q", path, got, want)
+			t.Fatalf("GetFileContents(%q) = %q; want %q", path, got, want)
 		}
 		return got
 	}
@@ -75,7 +75,7 @@ func TestGetFileContentsCache(t *testing.T) {
 	fs2 := &FS{Store: cs, FileCacheSize: int64(len(read("fold.go")))}
 	cs.getFiles.Store(0)
 	for _, path := range []string{"fold.go", "fold.go", "fields.go", "fold.go"} {
-		if _, err := fs2.getFileContents(ctx, mv, mh, path); err != nil {
+		if _, err := fs2.GetFileContents(ctx, mv, mh, path); err != nil {
 			t.Fatal(err)
 		}
 	}

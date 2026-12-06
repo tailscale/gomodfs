@@ -108,7 +108,7 @@ type FS struct {
 
 	// pathContentsMu guards pathContents.
 	pathContentsMu sync.Mutex
-	// pathContents caches file contents by path, for getFileContents. Its
+	// pathContents caches file contents by path, for GetFileContents. Its
 	// sizes are in bytes, and it's lazily set up with a MaxSize of
 	// GetFileCacheSize.
 	pathContents lru.Cache[pathContentsKey, []byte]
@@ -128,16 +128,17 @@ func (fs *FS) GetFileCacheSize() int64 {
 	return cmp.Or(fs.FileCacheSize, defaultFileCacheSize)
 }
 
-// getFileContents returns the contents of the file at path in module
+// GetFileContents returns the contents of the file at path in module
 // version mv, whose handle is mh.
 //
 // Unlike fs.Store.GetFile, it caches the contents, keeping up to
-// GetFileCacheSize bytes, for filesystems that read files by path. (NFS
+// GetFileCacheSize bytes, for servers that read files by path. (NFS
 // caches by handle instead; see getFileContents on NFSHandler.) WinFsp
 // needs it because Windows drops a file's cached data once no process has
 // it open, so without this, each go command that read a file would get it
-// from the store again.
-func (fs *FS) getFileContents(ctx context.Context, mv store.ModuleVersion, mh store.ModHandle, path string) ([]byte, error) {
+// from the store again. The remote store API's handler uses it so that
+// clients reading the same file don't each cost a store read.
+func (fs *FS) GetFileContents(ctx context.Context, mv store.ModuleVersion, mh store.ModHandle, path string) ([]byte, error) {
 	k := pathContentsKey{mv, path}
 	fs.pathContentsMu.Lock()
 	v, ok := fs.pathContents.GetOk(k)

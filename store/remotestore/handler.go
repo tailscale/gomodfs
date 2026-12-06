@@ -27,6 +27,10 @@ type FSBackend interface {
 	// GetMetaFileByExt returns metadata file contents for "mod", "info", or "ziphash".
 	GetMetaFileByExt(ctx context.Context, mv store.ModuleVersion, ext string) ([]byte, error)
 
+	// GetFileContents returns the contents of the file at path in mv, whose
+	// handle is mh, from an in-memory cache or else the store.
+	GetFileContents(ctx context.Context, mv store.ModuleVersion, mh store.ModHandle, path string) ([]byte, error)
+
 	// GetStore returns the underlying store.Store.
 	GetStore() store.Store
 }
@@ -158,7 +162,7 @@ func (h *handler) handleFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	data, err := h.store.GetFile(ctx, mh, filePath)
+	data, err := h.backend.GetFileContents(ctx, mv, mh, filePath)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			http.Error(w, "file not found", http.StatusNotFound)

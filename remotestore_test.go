@@ -386,3 +386,49 @@ func TestRemoteStoreFileMode(t *testing.T) {
 		t.Fatal("Stat(mem.go): file should have non-zero permissions")
 	}
 }
+
+// TestRemoteStoreServerFileCache tests that the remote store API's handler
+// serves repeated reads of a file from its FS's file cache, not the store.
+func TestRemoteStoreServerFileCache(t *testing.T) {
+	gs := &gitstore.Storage{GitRepo: testGitDir(t)}
+	addStopGitStoreCleanup(t, gs)
+	cs := &getFileCountingStore{Store: gs}
+	serverFS := &FS{
+		Store: cs,
+		Client: &http.Client{
+			Transport: testDataTransport{},
+		},
+		Logf: t.Logf,
+	}
+	ts := httptest.NewServer(remotestore.Handler(serverFS))
+	t.Cleanup(ts.Close)
+
+	ctx := t.Context()
+	mv := store.ModuleVersion{
+		Module:  "go4.org/mem",
+		Version: "v0.0.0-20240501181205-ae6ca9944745",
+	}
+
+	// Each client is a separate guest, with no cache shared between them.
+	var want []byte
+	for i := range 3 {
+		clientStore := &remotestore.Store{BaseURL: ts.URL}
+		t.Cleanup(func() { clientStore.Close() })
+		mh, err := clientStore.GetZipRoot(ctx, mv)
+		if err != nil {
+			t.Fatalf("GetZipRoot: %v", err)
+		}
+		got, err := clientStore.GetFile(ctx, mh, "mem.go")
+		if err != nil {
+			t.Fatalf("GetFile: %v", err)
+		}
+		if i == 0 {
+			want = got
+		} else if string(got) != string(want) {
+			t.Fatalf("client %d got different mem.go contents", i)
+		}
+	}
+	if got := cs.getFiles.Load(); got != 1 {
+		t.Errorf("server store GetFile calls = %d; want 1", got)
+	}
+}

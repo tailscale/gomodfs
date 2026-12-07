@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/tailscale/gomodfs/internal/synthzip"
 	"github.com/tailscale/gomodfs/store"
 	"golang.org/x/net/webdav"
 )
@@ -98,13 +99,16 @@ func (d webdavFS) Stat(ctx context.Context, name string) (fi os.FileInfo, retErr
 	}
 	if ext := dp.CacheDownloadFileExt; ext != "" {
 		sp := d.fs.Stats.StartSpan("webdav.Stat-et-" + ext)
-		v, err := d.fs.getMetaFileByExt(ctx, dp.ModVersion, ext)
+		size, err := d.fs.getMetaFileSize(ctx, dp.ModVersion, ext)
 		sp.End(err)
 		if err != nil {
 			log.Printf("Failed to get %s file for %v: %v", dp.CacheDownloadFileExt, dp.ModVersion, err)
+			if errors.Is(err, synthzip.ErrTooLarge) {
+				return nil, os.ErrNotExist // see getZipArchive
+			}
 			return nil, syscall.EIO
 		}
-		return regFileInfo{name: name, size: int64(len(v))}, nil
+		return regFileInfo{name: name, size: size}, nil
 	}
 
 	if !dp.InZip {
@@ -183,6 +187,23 @@ func (d webdavFS) OpenFile(ctx context.Context, name string, flag int, perm os.F
 	}
 	if ext := dp.CacheDownloadFileExt; ext != "" {
 		sp := d.fs.Stats.StartSpan("webdav.OpenFile-ext-" + ext)
+		if ext == "zip" {
+			archive, err := d.fs.getZipArchive(ctx, dp.ModVersion)
+			sp.End(err)
+			if err != nil {
+				log.Printf("Failed to get zip archive for %v: %v", dp.ModVersion, err)
+				if errors.Is(err, synthzip.ErrTooLarge) {
+					return nil, os.ErrNotExist // see getZipArchive
+				}
+				return nil, syscall.EIO
+			}
+			return wdRegularFile{
+				ReadSeeker: io.NewSectionReader(archive, 0, archive.Size()),
+				Closer:     io.NopCloser(nil),
+				size:       archive.Size(),
+				path:       name,
+			}, nil
+		}
 		v, err := d.fs.getMetaFileByExt(ctx, dp.ModVersion, ext)
 		sp.End(err)
 		if err != nil {

@@ -7,7 +7,9 @@ package gomodfs
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"log"
 	"math"
 	"os"
@@ -21,6 +23,7 @@ import (
 
 	"github.com/hanwen/go-fuse/v2/fs"
 	"github.com/hanwen/go-fuse/v2/fuse"
+	"github.com/tailscale/gomodfs/internal/synthzip"
 	"github.com/tailscale/gomodfs/store"
 	"golang.org/x/mod/module"
 )
@@ -407,6 +410,51 @@ func (f *memFile) Getattr(_ context.Context, h fs.FileHandle, out *fuse.AttrOut)
 	return 0
 }
 
+// zipFile is a synthetic module .zip file. It reads file contents only
+// when a read needs them.
+type zipFile struct {
+	fs.Inode
+	fs   *FS
+	mv   store.ModuleVersion
+	size int64
+}
+
+var (
+	_ = (fs.NodeOpener)((*zipFile)(nil))
+	_ = (fs.NodeReader)((*zipFile)(nil))
+	_ = (fs.NodeGetattrer)((*zipFile)(nil))
+)
+
+func (f *zipFile) Read(ctx context.Context, h fs.FileHandle, dest []byte, off int64) (fuse.ReadResult, syscall.Errno) {
+	ctx = maybeIgnoreIgnoreContext(ctx)
+	archive, err := f.fs.getZipArchive(ctx, f.mv)
+	if err != nil {
+		log.Printf("Failed to get zip archive for %v: %v", f.mv, err)
+		return nil, syscall.EIO
+	}
+	n, err := archive.ReadAt(dest, off)
+	if err != nil && err != io.EOF {
+		log.Printf("zip ReadAt: %v", err)
+		return nil, syscall.EIO
+	}
+	return fuse.ReadResultData(dest[:n]), 0
+}
+
+func (f *zipFile) Open(_ context.Context, flags uint32) (fs.FileHandle, uint32, syscall.Errno) {
+	if !isReadonlyOpenFlags(flags) {
+		log.Printf("non-readonly open with flags %x", flags)
+		return nil, 0, syscall.EINVAL
+	}
+	return nil, fuse.FOPEN_KEEP_CACHE, 0
+}
+
+func (f *zipFile) Getattr(_ context.Context, h fs.FileHandle, out *fuse.AttrOut) syscall.Errno {
+	out.AttrValid = 86400 * 90 // valid forever; 90 days will do
+	out.Mode = fuse.S_IFREG | 0644
+	out.Size = uint64(f.size)
+	return 0
+}
+
 type symLink struct {
 	fs.Inode
 	contents []byte // contents of symlink
@@ -529,8 +577,8 @@ func (n *cacheDownloadNode) lookupUnderModule(ctx context.Context, name string, 
 
 	dotExt := filepath.Ext(name)
 	switch dotExt {
-	case ".info", ".mod", ".ziphash":
-		ext := dotExt[1:] // "info", "mod", "ziphash"
+	case ".info", ".mod", ".ziphash", ".zip":
+		ext := dotExt[1:] // "info", "mod", "ziphash", "zip"
 
 		sp := n.fs.Stats.StartSpan("get-metafile-" + ext)
 		defer func() {
@@ -545,6 +593,26 @@ func (n *cacheDownloadNode) lookupUnderModule(ctx context.Context, name string, 
 		mv := store.ModuleVersion{
 			Module:  n.module,
 			Version: version,
+		}
+
+		if ext == "zip" {
+			archive, err := n.fs.getZipArchive(ctx, mv)
+			if err != nil {
+				log.Printf("Failed to get zip archive for %v: %v", mv, err)
+				if errors.Is(err, synthzip.ErrTooLarge) {
+					return nil, syscall.ENOENT // see getZipArchive
+				}
+				return nil, syscall.EIO
+			}
+			out.Size = uint64(archive.Size())
+			in := n.NewInode(ctx, &zipFile{
+				fs:   n.fs,
+				mv:   mv,
+				size: archive.Size(),
+			}, fs.StableAttr{
+				Mode: fuse.S_IFREG | 0644,
+			})
+			return in, 0
 		}
 
 		v, err := n.fs.getMetaFileByExt(ctx, mv, ext)

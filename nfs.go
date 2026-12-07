@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/go-git/go-billy/v5"
+	"github.com/tailscale/gomodfs/internal/synthzip"
 	"github.com/tailscale/gomodfs/store"
 	"github.com/tailscale/gomodfs/temp-dev-fork/willscott/go-nfs"
 	"tailscale.com/util/mak"
@@ -233,12 +234,15 @@ func (b billyFS) Lstat(filename string) (os.FileInfo, error) {
 	ctx := context.TODO()
 
 	if ext := mp.CacheDownloadFileExt; ext != "" {
-		v, err := b.fs.getMetaFileByExt(ctx, mp.ModVersion, ext)
+		size, err := b.fs.getMetaFileSize(ctx, mp.ModVersion, ext)
 		if err != nil {
 			b.fs.logf("Failed to get %s file for %v: %v", ext, mp.ModVersion, err)
+			if errors.Is(err, synthzip.ErrTooLarge) {
+				return nil, os.ErrNotExist // see getZipArchive
+			}
 			return nil, syscall.EIO
 		}
-		return regFileInfo{name: filepath.Base(filename), size: int64(len(v))}, nil
+		return regFileInfo{name: filepath.Base(filename), size: size}, nil
 	}
 
 	if !mp.InZip {
@@ -437,6 +441,8 @@ func (h *NFSHandler) fromHandle(handle handle) (ret handleTarget, err error) {
 		return mkTargetFromPath(cdPath(mv, "mod")), nil
 	case cdFileZiphash:
 		return mkTargetFromPath(cdPath(mv, "ziphash")), nil
+	case cdFileZip:
+		return mkTargetFromPath(cdPath(mv, "zip")), nil
 	case pathHashTSGo:
 		if trip, ok := isTSGoModule(mv); ok {
 			return mkTargetFromPath(tsGoZipRoot(trip) + ".extracted"), nil
@@ -514,6 +520,10 @@ func (n *NFSHandler) OnNFSRead(ctx context.Context, handleb []byte, offset uint6
 
 	handle := handle(handleb)
 
+	if pathHash(handle[sha256.Size:]) == cdFileZip {
+		return n.readZip(ctx, handle, offset, count)
+	}
+
 	contents, attr, err := n.getFileContents(ctx, handle)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -538,6 +548,44 @@ func (n *NFSHandler) OnNFSRead(ctx context.Context, handleb []byte, offset uint6
 		res.EOF = true
 	}
 	return res, nil
+}
+
+// readZip reads from a synthetic module .zip file. It does not use the cache
+// of full file contents, because it reads only the part of the zip that the
+// client asks for.
+func (n *NFSHandler) readZip(ctx context.Context, h handle, offset uint64, count uint32) (*nfs.NFSReadResult, error) {
+	ht, err := n.fromHandle(h)
+	if err != nil {
+		return nil, &nfs.NFSStatusError{
+			NFSStatus:  nfs.NFSStatusStale,
+			WrappedErr: err,
+		}
+	}
+	archive, err := n.fs.getZipArchive(ctx, parsePath(ht.path).ModVersion)
+	if err != nil {
+		if os.IsNotExist(err) || errors.Is(err, synthzip.ErrTooLarge) {
+			return nil, &nfs.NFSStatusError{
+				NFSStatus:  nfs.NFSStatusNoEnt,
+				WrappedErr: err,
+			}
+		}
+		return nil, err
+	}
+	size := uint64(archive.Size())
+	offset = min(offset, size)
+	buf := make([]byte, min(uint64(count), 16<<20, size-offset))
+	nr, err := archive.ReadAt(buf, int64(offset))
+	if err != nil && err != io.EOF {
+		return nil, err
+	}
+	attr := regFileAttr(ht.path)
+	attr.Filesize = size
+	attr.Used = size
+	return &nfs.NFSReadResult{
+		Attr: attr,
+		Data: buf[:nr],
+		EOF:  offset+uint64(nr) == size,
+	}, nil
 }
 
 func (n *NFSHandler) getFileContents(ctx context.Context, h handle) ([]byte, *nfs.FileAttribute, error) {
@@ -642,8 +690,10 @@ func setNFSTime(attr *nfs.FileAttribute, t time.Time) {
 	attr.Ctime = attr.Atime
 }
 
-func (n *NFSHandler) getFileContentsUncached(ctx context.Context, filename string) (data []byte, attr *nfs.FileAttribute, err error) {
-	attr = &nfs.FileAttribute{
+// regFileAttr returns the attributes of the regular file filename, without
+// its size.
+func regFileAttr(filename string) *nfs.FileAttribute {
+	attr := &nfs.FileAttribute{
 		Type:     nfs.FileTypeRegular,
 		FileMode: 0444, // unless overridden later
 		Nlink:    1,
@@ -652,6 +702,11 @@ func (n *NFSHandler) getFileContentsUncached(ctx context.Context, filename strin
 	hasher := fnv.New64()
 	_, _ = hasher.Write([]byte(filename))
 	attr.Fileid = hasher.Sum64()
+	return attr
+}
+
+func (n *NFSHandler) getFileContentsUncached(ctx context.Context, filename string) (data []byte, attr *nfs.FileAttribute, err error) {
+	attr = regFileAttr(filename)
 
 	defer func() {
 		if err == nil {

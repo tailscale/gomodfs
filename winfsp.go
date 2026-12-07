@@ -19,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/tailscale/gomodfs/internal/synthzip"
 	"github.com/winfsp/go-winfsp"
 	"github.com/winfsp/go-winfsp/gofs"
 	"golang.org/x/sys/windows"
@@ -179,13 +180,16 @@ func (pfs *fspFS) Stat(name string) (fi os.FileInfo, retErr error) {
 	}
 	if ext := dp.CacheDownloadFileExt; ext != "" {
 		sp := d.fs.Stats.StartSpan("fsp.Stat-et-" + ext)
-		v, err := d.fs.getMetaFileByExt(ctx, dp.ModVersion, ext)
+		size, err := d.fs.getMetaFileSize(ctx, dp.ModVersion, ext)
 		sp.End(err)
 		if err != nil {
 			log.Printf("Failed to get %s file for %v: %v", dp.CacheDownloadFileExt, dp.ModVersion, err)
+			if errors.Is(err, synthzip.ErrTooLarge) {
+				return nil, os.ErrNotExist // see getZipArchive
+			}
 			return nil, syscall.EIO
 		}
-		return regFileInfo{name: name, size: int64(len(v))}, nil
+		return regFileInfo{name: name, size: size}, nil
 	}
 
 	if !dp.InZip {
@@ -277,6 +281,24 @@ func (pfs *fspFS) OpenFile(name string, flag int, perm os.FileMode) (retFile gof
 	}
 	if ext := dp.CacheDownloadFileExt; ext != "" {
 		sp := d.fs.Stats.StartSpan("fsp.OpenFile-ext-" + ext)
+		if ext == "zip" {
+			archive, err := d.fs.getZipArchive(ctx, dp.ModVersion)
+			sp.End(err)
+			if err != nil {
+				log.Printf("Failed to get zip archive for %v: %v", dp.ModVersion, err)
+				if errors.Is(err, synthzip.ErrTooLarge) {
+					return nil, os.ErrNotExist // see getZipArchive
+				}
+				return nil, syscall.EIO
+			}
+			return &winFSPRegularFile{
+				fi: regFileInfo{
+					name: base,
+					size: archive.Size(),
+				},
+				ra: archive,
+			}, nil
+		}
 		v, err := d.fs.getMetaFileByExt(ctx, dp.ModVersion, ext)
 		sp.End(err)
 		if err != nil {
@@ -361,6 +383,9 @@ type winFSPRegularFile struct {
 	// the first ReadAt, and again on later ones until it succeeds.
 	getContents func() ([]byte, error)
 
+	// ra, if non-nil, is used for reads in place of the contents.
+	ra io.ReaderAt
+
 	mu       sync.Mutex
 	contents []byte // the contents, once known
 	haveData bool   // contents is valid
@@ -403,6 +428,13 @@ func (f *winFSPRegularFile) Read(p []byte) (n int, err error) {
 }
 
 func (f *winFSPRegularFile) ReadAt(p []byte, off int64) (n int, err error) {
+	if f.ra != nil {
+		n, err = f.ra.ReadAt(p, off)
+		if err == io.EOF && n > 0 {
+			err = nil
+		}
+		return n, err
+	}
 	contents, err := f.data()
 	if err != nil {
 		return 0, err

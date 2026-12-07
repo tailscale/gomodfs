@@ -7,6 +7,7 @@ package remotestore
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -17,6 +18,7 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"slices"
 	"sync"
 	"time"
 
@@ -225,6 +227,23 @@ func (s *Store) Readdir(_ context.Context, h store.ModHandle, dirPath string) ([
 		return nil, os.ErrNotExist
 	}
 	return ents, nil
+}
+
+// GetZipFileEntries returns the path and size of each file in a module
+// version, sorted by path. It uses the cached modmap and does no I/O.
+func (s *Store) GetZipFileEntries(_ context.Context, h store.ModHandle) ([]store.ZipFileEntry, error) {
+	rmh := h.(*remoteModHandle)
+	entries := make([]store.ZipFileEntry, 0, len(rmh.files))
+	for p, fm := range rmh.files {
+		entries = append(entries, store.ZipFileEntry{
+			Path: p,
+			Size: fm.Size,
+		})
+	}
+	slices.SortFunc(entries, func(a, b store.ZipFileEntry) int {
+		return cmp.Compare(a.Path, b.Path)
+	})
+	return entries, nil
 }
 
 // GetFile fetches a file's contents from the server.

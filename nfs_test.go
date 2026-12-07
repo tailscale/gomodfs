@@ -5,6 +5,7 @@ package gomodfs
 
 import (
 	"archive/zip"
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -22,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tailscale/gomodfs/store"
 	"github.com/tailscale/gomodfs/store/gitstore"
 )
 
@@ -252,6 +254,7 @@ func TestNFSHandles(t *testing.T) {
 		"cache/download/go4.org/mem/@v/v0.0.0-20240501181205-ae6ca9944745.info",
 		"cache/download/go4.org/mem/@v/v0.0.0-20240501181205-ae6ca9944745.mod",
 		"cache/download/go4.org/mem/@v/v0.0.0-20240501181205-ae6ca9944745.ziphash",
+		"cache/download/go4.org/mem/@v/v0.0.0-20240501181205-ae6ca9944745.zip",
 		"tsgo-linux-amd64/1cd3bf1a6eaf559aa8c00e749289559c884cef09.extracted",
 		"tsgo-linux-amd64/1cd3bf1a6eaf559aa8c00e749289559c884cef09/fake.bash",
 		"tsgo-linux-amd64/1cd3bf1a6eaf559aa8c00e749289559c884cef09/bin/gofmt",
@@ -299,6 +302,62 @@ func TestNFSHandles(t *testing.T) {
 		if gotPath != path {
 			t.Errorf("FromHandle(handle of %q) didn't round trip; went to %q instead", path, gotPath)
 		}
+	}
+}
+
+func TestZipFile(t *testing.T) {
+	gitCacheDir := testGitDir(t)
+	h := testNFSHandler(t, gitCacheDir)
+
+	// Trigger download of the go4.org/mem module.
+	wantRegSize(t, h, "go4.org/mem@v0.0.0-20240501181205-ae6ca9944745/LICENSE", 11358)
+
+	// Read the synthetic .zip file in small chunks, as an NFS client can.
+	zipPath := "cache/download/go4.org/mem/@v/v0.0.0-20240501181205-ae6ca9944745.zip"
+	ctx := context.Background()
+	zh := h.ToHandle(h.billyFS(), splitSegs(zipPath))
+	var data []byte
+	for {
+		res, err := h.OnNFSRead(ctx, zh, uint64(len(data)), 1000)
+		if err != nil {
+			t.Fatalf("OnNFSRead(%q, %d): %v", zipPath, len(data), err)
+		}
+		data = append(data, res.Data...)
+		if res.EOF {
+			if res.Attr.Filesize != uint64(len(data)) {
+				t.Errorf("Filesize = %d; want %d", res.Attr.Filesize, len(data))
+			}
+			break
+		}
+		if len(res.Data) == 0 {
+			t.Fatal("OnNFSRead returned no data and no EOF")
+		}
+	}
+
+	// checkZipHash checks the contents of the archive. Here, check only
+	// that NFS reads return the same bytes.
+	archive, err := h.fs.getZipArchive(ctx, store.ModuleVersion{
+		Module:  "go4.org/mem",
+		Version: "v0.0.0-20240501181205-ae6ca9944745",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := io.ReadAll(io.NewSectionReader(archive, 0, archive.Size()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(data, want) {
+		t.Errorf("NFS reads returned %d bytes that differ from the archive (%d bytes)", len(data), len(want))
+	}
+
+	// Verify stat returns the correct size.
+	fi, err := h.billyFS().Lstat(zipPath)
+	if err != nil {
+		t.Fatalf("Lstat(%q): %v", zipPath, err)
+	}
+	if fi.Size() != int64(len(data)) {
+		t.Errorf("Lstat size = %d; want %d", fi.Size(), len(data))
 	}
 }
 

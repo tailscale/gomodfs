@@ -412,7 +412,8 @@ func TestRemoteStoreServerFileCache(t *testing.T) {
 	// Each client is a separate guest, with no cache shared between them.
 	var want []byte
 	for i := range 3 {
-		clientStore := &remotestore.Store{BaseURL: ts.URL}
+		// No prefetching, which would read the module's other files.
+		clientStore := &remotestore.Store{BaseURL: ts.URL, PrefetchInFlight: -1}
 		t.Cleanup(func() { clientStore.Close() })
 		mh, err := clientStore.GetZipRoot(ctx, mv)
 		if err != nil {

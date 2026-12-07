@@ -20,6 +20,7 @@ import (
 	"path"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pierrec/lz4/v4"
@@ -34,12 +35,38 @@ type Store struct {
 	BaseURL string       // e.g. "http://localhost:8090"
 	Client  *http.Client // or nil for http.DefaultClient
 
+	// PrefetchInFlight is how many files GetFile prefetches at once (see
+	// prefetch.go). Zero means a default; negative disables prefetching.
+	PrefetchInFlight int
+
 	sf singleflight.Group
 
-	mu      sync.Mutex
-	modmaps map[store.ModuleVersion]*remoteModHandle // cached modmap per MV
-	meta    map[metaKey][]byte                       // cached .info, .mod and .ziphash files
-	tmpDir  string                                   // lazy-created temp dir for large files
+	prefetchWG        sync.WaitGroup // tracks prefetch goroutines, for tests
+	prefetchHits      atomic.Int64   // GetFile calls served by a prefetch
+	prefetchFetches   atomic.Int64   // files fetched by prefetches
+	prefetchEvictions atomic.Int64   // prefetched files dropped before use
+
+	mu              sync.Mutex
+	modmaps         map[store.ModuleVersion]*remoteModHandle // cached modmap per MV
+	meta            map[metaKey][]byte                       // cached .info, .mod and .ziphash files
+	tmpDir          string                                   // lazy-created temp dir for large files
+	prefetched      map[fileKey]*prefetchEntry               // prefetches no GetFile has taken
+	prefetchedBytes int64                                    // sum of fetched prefetched files' sizes
+	prefetchOrder   []fileKey                                // fetched prefetches, oldest first
+	prefetchSem     chan struct{}                            // limits prefetches in flight
+
+	// If non-zero, these override maxPrefetchedBytes,
+	// defaultPrefetchBudgetFiles, and defaultPrefetchBudgetBytes, for tests.
+	maxPrefetchedBytes  int64
+	prefetchBudgetFiles int
+	prefetchBudgetBytes int64
+}
+
+// PrefetchStats returns how many GetFile calls a prefetch served, how many
+// files prefetches fetched, and how many prefetched files were dropped
+// before any GetFile asked for them.
+func (s *Store) PrefetchStats() (hits, fetches, evictions int64) {
+	return s.prefetchHits.Load(), s.prefetchFetches.Load(), s.prefetchEvictions.Load()
 }
 
 // metaKey is the key of a cached metadata file: ext is "info", "mod" or
@@ -89,6 +116,13 @@ type remoteModHandle struct {
 	mv    store.ModuleVersion
 	files ModVersionMap             // path -> FileMeta
 	dirs  map[string][]store.Dirent // dir path -> entries
+
+	// classPaths are the sorted paths of the files of each prefetch class,
+	// made when first needed, and prefetchQueued the paths that a prefetch
+	// has queued, or that a GetFile fetched itself, so later prefetches
+	// skip them. They're guarded by Store.mu.
+	classPaths     [3][]string
+	prefetchQueued map[string]bool
 }
 
 // CachedModules returns module versions that have been fetched via GetZipRoot.
@@ -246,18 +280,31 @@ func (s *Store) GetZipFileEntries(_ context.Context, h store.ModHandle) ([]store
 	return entries, nil
 }
 
-// GetFile fetches a file's contents from the server.
+// GetFile fetches a file's contents from the server, or returns them from
+// a prefetch. The first GetFile of a file in a prefetch class of a module
+// version starts prefetching its other files of that class.
 func (s *Store) GetFile(ctx context.Context, h store.ModHandle, filePath string) ([]byte, error) {
 	rmh := h.(*remoteModHandle)
 
 	// Verify the file exists in the modmap.
-	if _, ok := rmh.files[filePath]; !ok {
+	fm, ok := rmh.files[filePath]
+	if !ok {
 		if _, ok := rmh.dirs[filePath]; ok {
 			return nil, store.ErrIsDir
 		}
 		return nil, os.ErrNotExist
 	}
 
+	if data, ok := s.takePrefetched(ctx, fileKey{rmh, filePath}); ok {
+		return data, nil
+	}
+	s.maybePrefetch(ctx, rmh, classOf(filePath, fm.Size), filePath)
+	return s.fetchFile(ctx, rmh, filePath)
+}
+
+// fetchFile fetches the contents of the file at filePath in rmh from the
+// server.
+func (s *Store) fetchFile(ctx context.Context, rmh *remoteModHandle, filePath string) ([]byte, error) {
 	escaped, err := mvToEscapedPath(rmh.mv)
 	if err != nil {
 		return nil, err

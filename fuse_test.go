@@ -8,8 +8,10 @@
 package gomodfs
 
 import (
+	"errors"
 	"flag"
 	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -224,5 +226,103 @@ func TestFilesystem(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// mountTestFUSE mounts mfs with FUSE in a new temporary directory, which it
+// returns. It unmounts at the end of the test. It skips the test if FUSE
+// isn't available.
+func mountTestFUSE(t *testing.T, mfs *FS) string {
+	t.Helper()
+	if _, err := os.Stat("/dev/fuse"); err != nil && runtime.GOOS == "linux" {
+		t.Skipf("no FUSE: %v", err)
+	}
+	mnt := t.TempDir()
+	mr, err := mfs.MountFUSE(mnt, &MountOpts{Debug: *debugFUSE})
+	if err != nil {
+		if runtime.GOOS != "linux" {
+			t.Skipf("FUSE mount failed: %v", err)
+		}
+		t.Fatalf("MountFUSE: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := mr.Unmount(); err != nil {
+			t.Errorf("Unmount: %v", err)
+		}
+	})
+	return mnt
+}
+
+// newOfflineTestFS returns an FS backed by a new git store that downloads
+// modules from testdata, using testDataTransport.
+func newOfflineTestFS(t *testing.T) *FS {
+	t.Helper()
+	st := &gitstore.Storage{GitRepo: testGitDir(t)}
+	addStopGitStoreCleanup(t, st)
+	return &FS{
+		Store:  st,
+		Client: &http.Client{Transport: testDataTransport{}},
+		Logf:   t.Logf,
+	}
+}
+
+func TestFUSENotExist(t *testing.T) {
+	mnt := mountTestFUSE(t, newOfflineTestFS(t))
+
+	const mem = "go4.org/mem@v0.0.0-20240501181205-ae6ca9944745"
+	const memDL = "cache/download/go4.org/mem/@v/"
+	if _, err := os.Stat(filepath.Join(mnt, mem, "mem.go")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(mnt, memDL, "v0.0.0-20240501181205-ae6ca9944745.mod")); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, name := range []string{
+		".git",
+		"go4.org/.DS_Store",
+		"github.com/Upper@v1.0.0", // unescaped uppercase is invalid
+		"github.com/foo@v1.0.0-!", // invalid version escape
+		mem + "/no-such-file.go",
+		"cache/.lock",
+		"cache/download/.DS_Store",
+		"cache/download/github.com/Upper/@v/v1.0.0.mod",
+		memDL + "list",
+		memDL + "v0.0.0-20240501181205-ae6ca9944745.lock",
+		memDL + "v0.0.0-20240501181205-ae6ca9944745.zip.partial",
+		memDL + "v0.0.0-!.mod", // invalid version escape
+	} {
+		_, err := os.Stat(filepath.Join(mnt, name))
+		if !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("Stat(%q) = %v; want ENOENT", name, err)
+		}
+	}
+}
+
+func TestReadAtBytes(t *testing.T) {
+	b := []byte("hello")
+	tests := []struct {
+		off  int64
+		n    int
+		want string
+	}{
+		{0, 5, "hello"},
+		{0, 10, "hello"},
+		{1, 2, "el"},
+		{4, 10, "o"},
+		{5, 10, ""},
+		{6, 10, ""},
+		{1 << 62, 10, ""},
+		{-1, 10, ""},
+	}
+	for _, tt := range tests {
+		res := readAtBytes(b, make([]byte, tt.n), tt.off)
+		got, st := res.Bytes(nil)
+		if st != fuse.OK {
+			t.Fatalf("Bytes status = %v", st)
+		}
+		if string(got) != tt.want {
+			t.Errorf("readAtBytes(off=%d, n=%d) = %q; want %q", tt.off, tt.n, got, tt.want)
+		}
 	}
 }

@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -39,6 +38,7 @@ func (f *FS) MountFUSE(mntPoint string, opt *MountOpts) (MountRunner, error) {
 	fsOpts := &fs.Options{
 		MountOptions: fuse.MountOptions{
 			Debug:         opt.Debug,
+			AllowOther:    opt.AllowOther,
 			FsName:        "gomodfs",
 			DisableXAttrs: true,
 			Options:       []string{"ro"},
@@ -105,6 +105,12 @@ func setLongTTL(out *fuse.EntryOut) {
 func (n *moduleNameNode) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
 	ctx = maybeIgnoreIgnoreContext(ctx)
 
+	if strings.HasPrefix(name, ".") && !(len(n.paths) == 0 && name == statusFile) {
+		// Dot files (.git, .DS_Store, etc) may exist inside a module's
+		// zip, but never above one. See parsePath.
+		return nil, syscall.ENOENT
+	}
+
 	setLongTTL(out)
 	if len(n.paths) == 0 {
 		if name == "cache" {
@@ -150,23 +156,16 @@ func (n *moduleNameNode) Lookup(ctx context.Context, name string, out *fuse.Entr
 		} else {
 			escName = finalFrag
 		}
-		modName, err := module.UnescapePath(escName)
-		if err != nil {
-			log.Printf("Failed to unescape module name %q: %v", escName, err)
-			return nil, syscall.EIO
-		}
-		ver, err := module.UnescapeVersion(escVer)
-		if err != nil {
-			log.Printf("Failed to unescape version %q: %v", escVer, err)
-			return nil, syscall.EIO
-		}
-		mv := store.ModuleVersion{
-			Module:  modName,
-			Version: ver,
+		mv, ok := parseModVersion(escName, escVer)
+		if !ok {
+			if n.fs.Verbose {
+				log.Printf("Lookup of invalid module version %q@%q", escName, escVer)
+			}
+			return nil, syscall.ENOENT
 		}
 		root, err := n.fs.getZipRoot(ctx, mv)
 		if err != nil {
-			log.Printf("Failed to get ziproot handle for module %q: %v", modName, err)
+			log.Printf("Failed to get ziproot handle for %v: %v", mv, err)
 			return nil, syscall.EIO
 		}
 		return n.NewInode(ctx, &pathUnderZipRoot{
@@ -380,23 +379,17 @@ func (n *pathUnderZipRoot) Read(ctx context.Context, h fs.FileHandle, dest []byt
 		n.haveFileContent = true
 	}
 
-	if off > math.MaxInt {
-		// TODO: care about 32-bit machines? not today. but 2GB source files
-		// seem unlikely.
-		log.Printf("Read called with off %d, which is too large", off)
-		return nil, syscall.EINVAL
-	}
+	return readAtBytes(n.fileContent, dest, off), 0
+}
 
-	end := int(off) + len(dest)
-	if end < int(off) {
-		log.Printf("Read called with off %d, which is too large", off)
-		return nil, syscall.EINVAL
+// readAtBytes returns the read result for reading up to len(dest) bytes
+// of b at offset off. Reads at or past the end of b return no data.
+func readAtBytes(b, dest []byte, off int64) fuse.ReadResult {
+	if off < 0 || off >= int64(len(b)) {
+		return fuse.ReadResultData(nil)
 	}
-
-	if end > len(n.fileContent) {
-		end = len(n.fileContent)
-	}
-	return fuse.ReadResultData(n.fileContent[int(off):end]), 0
+	end := min(off+int64(len(dest)), int64(len(b)))
+	return fuse.ReadResultData(b[off:end])
 }
 
 type memFile struct {
@@ -412,11 +405,7 @@ var (
 )
 
 func (f *memFile) Read(_ context.Context, h fs.FileHandle, dest []byte, off int64) (fuse.ReadResult, syscall.Errno) {
-	end := int(off) + len(dest)
-	if end > len(f.contents) {
-		end = len(f.contents)
-	}
-	return fuse.ReadResultData(f.contents[off:end]), 0
+	return readAtBytes(f.contents, dest, off), 0
 }
 
 func (f *memFile) Open(_ context.Context, flags uint32) (fs.FileHandle, uint32, syscall.Errno) {
@@ -561,11 +550,15 @@ func (n *cacheDownloadNode) Lookup(ctx context.Context, name string, out *fuse.E
 		return n.lookupUnderModule(ctx, name, out)
 	}
 
+	if strings.HasPrefix(name, ".") {
+		// Dot files never exist under cache/download. See parsePath.
+		return nil, syscall.ENOENT
+	}
+
 	if name == "@v" {
 		unescaped, err := module.UnescapePath(strings.Join(n.segs, "/"))
 		if err != nil {
-			log.Printf("Failed to unescape module name %q: %v", n.segs, err)
-			return nil, syscall.EIO
+			return nil, syscall.ENOENT
 		}
 		in := n.NewInode(ctx, &cacheDownloadNode{
 			fs:     n.fs,
@@ -613,7 +606,11 @@ func (n *cacheDownloadNode) lookupUnderModule(ctx context.Context, name string, 
 			}
 		}()
 
-		version := strings.TrimSuffix(name, dotExt) // "v0.0.0-20240501181205-ae6ca9944745"
+		escVer := strings.TrimSuffix(name, dotExt) // "v0.0.0-20240501181205-ae6ca9944745"
+		version, err := module.UnescapeVersion(escVer)
+		if err != nil {
+			return nil, syscall.ENOENT
+		}
 		mv := store.ModuleVersion{
 			Module:  n.module,
 			Version: version,
@@ -668,8 +665,12 @@ func (n *cacheDownloadNode) lookupUnderModule(ctx context.Context, name string, 
 		return nil, syscall.ENOENT
 	}
 
-	log.Printf("TODO: unhandled lookup(%q) in module %q", name, n.module)
-	return nil, syscall.EIO
+	// Anything else (such as the "list" file, or lock files) doesn't
+	// exist. See parsePath.
+	if n.fs.Verbose {
+		log.Printf("Lookup(%q) in %q/@v: not found", name, n.module)
+	}
+	return nil, syscall.ENOENT
 }
 
 type statusFileNode struct {
@@ -691,11 +692,7 @@ func (f *statusFileNode) Read(_ context.Context, h fs.FileHandle, dest []byte, o
 		log.Printf("statusFile.Getattr called with non-statusFH handle %T", h)
 		return fuse.ReadResultData(nil), syscall.EIO
 	}
-	end := int(off) + len(dest)
-	if end > len(fh.json) {
-		end = len(fh.json)
-	}
-	return fuse.ReadResultData(fh.json[off:end]), 0
+	return readAtBytes(fh.json, dest, off), 0
 }
 
 func (f *statusFileNode) Getattr(_ context.Context, h fs.FileHandle, out *fuse.AttrOut) syscall.Errno {

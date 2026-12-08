@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"reflect"
 	"runtime"
 	"syscall"
@@ -30,7 +31,11 @@ const (
 
 var (
 	useWinFSP = flag.Bool("winfsp", false, "on Windows, use WinFSP to mount the filesystem")
+	fuseMount = flag.String("fuse-mount", "", "if non-empty, mount the filesystem with FUSE at this directory instead of serving NFS")
 )
+
+// servesNFS reports whether gomodfs is being started as an NFS server.
+func servesNFS() bool { return !*useWinFSP && *fuseMount == "" }
 
 func main() {
 	flag.Parse()
@@ -46,6 +51,8 @@ func main() {
 	var cmd *exec.Cmd
 	if *useWinFSP && runtime.GOOS == "windows" {
 		cmd = exec.Command(binPath, "-http-debug=127.0.0.1:8080", "-mount=M:", "-winfsp", "-verbose")
+	} else if *fuseMount != "" {
+		cmd = exec.Command(binPath, "-http-debug=127.0.0.1:8080", "-mount="+*fuseMount, "-verbose")
 	} else {
 		cmd = exec.Command(binPath, "-http-debug=127.0.0.1:8080", "-mount=", "-nfs=:2049", "-verbose")
 		if runtime.GOOS == "windows" {
@@ -64,7 +71,7 @@ func main() {
 	}
 
 	// Before we start, verify that the NFS port is not already in use.
-	if !*useWinFSP {
+	if servesNFS() {
 		if err := port2049Up(); err == nil {
 			log.Fatalf("NFS port 2049 is already in use; is gomodfs already running?")
 		}
@@ -106,7 +113,8 @@ func port2049Up() error {
 }
 
 // checkUp checks whether the gomodfs server is up by querying its /metrics
-// HTTP endpoint. It also checks that port 2049 is up.
+// HTTP endpoint. It also checks that port 2049 is up (for NFS) or that the
+// filesystem is mounted (for FUSE).
 func checkUp() error {
 	log, _ := os.ReadFile(logPath)
 
@@ -126,7 +134,14 @@ func checkUp() error {
 		return fmt.Errorf("status %v; log: %s", resp.Status, log)
 	}
 
-	if *useWinFSP {
+	if *fuseMount != "" {
+		// The status file exists only once gomodfs is serving the mount.
+		if _, err := os.Stat(filepath.Join(*fuseMount, ".gomodfs-status")); err != nil {
+			return fmt.Errorf("FUSE mount not up: %v; log: %s", err, log)
+		}
+		return nil
+	}
+	if !servesNFS() {
 		// No NFS server to check.
 		return nil
 	}

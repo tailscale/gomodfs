@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/hanwen/go-fuse/v2/fs"
 	"github.com/hanwen/go-fuse/v2/fuse"
@@ -35,7 +36,24 @@ func (f *FS) MountFUSE(mntPoint string, opt *MountOpts) (MountRunner, error) {
 		opt = &MountOpts{}
 	}
 
+	// The tree is immutable, so let the kernel cache entries and
+	// attributes for a long time. These are defaults for nodes that don't
+	// set their own (such as the root and the directories above module
+	// zip roots); go-fuse doesn't override nonzero per-node timeouts, such
+	// as the status file's short one.
+	//
+	// Negative entries are cached for a long time too, which saves a
+	// round trip for each of the many paths that cmd/go probes for and
+	// that don't exist. That's safe because lookups return ENOENT only
+	// for names that can never exist (see the tests in fuse_test.go).
+	// Lookups that fail for reasons that might be transient, such as a
+	// failure to fetch a module version, must return EIO instead, which
+	// the kernel doesn't cache.
+	longTimeout := 24 * time.Hour
 	fsOpts := &fs.Options{
+		EntryTimeout:    &longTimeout,
+		AttrTimeout:     &longTimeout,
+		NegativeTimeout: &longTimeout,
 		MountOptions: fuse.MountOptions{
 			Debug:         opt.Debug,
 			AllowOther:    opt.AllowOther,
@@ -196,11 +214,9 @@ type pathUnderZipRoot struct {
 	size int64       // for regular files; -1 if unknown (will require extra fetches)
 	path string      // empty for root, else "dir" or "dir/subdir"; no trailing slash
 
-	mu              sync.Mutex
-	haveFileContent bool // whether fileContent is valid
-	fileContent     []byte
-	ents            []*store.Dirent
-	ent             map[string]*store.Dirent // non-nil once ents is initialized
+	mu   sync.Mutex
+	ents []*store.Dirent
+	ent  map[string]*store.Dirent // non-nil once ents is initialized
 }
 
 var (
@@ -359,27 +375,22 @@ func (n *pathUnderZipRoot) Read(ctx context.Context, h fs.FileHandle, dest []byt
 		return nil, syscall.EISDIR
 	}
 
-	n.mu.Lock()
-	defer n.mu.Unlock()
-
 	span := n.fs.Stats.StartSpan("pathUnderZipRoot-Read")
-	defer span.End(nil) // TODO: track errors for stats?
 
-	if !n.haveFileContent {
-		var err error
-		span := n.fs.Stats.StartSpan("GetFile")
-		n.fileContent, err = n.fs.Store.GetFile(ctx, n.root, n.path)
-		span.End(err)
-		if err != nil {
-			if ctx.Err() == nil {
-				log.Printf("GetFile(%v, %q) failed: %v", n.mv, n.path, err)
-			}
-			return nil, syscall.EIO
+	// Read through the FS's bounded file contents cache rather than
+	// keeping a copy per inode, which would hold memory until the kernel
+	// forgets the inode, without regard to FileCacheSize. The kernel's
+	// page cache (see FOPEN_KEEP_CACHE in Open) serves most repeat reads
+	// without calling Read at all.
+	contents, err := n.fs.GetFileContents(ctx, n.mv, n.root, n.path)
+	span.End(err)
+	if err != nil {
+		if ctx.Err() == nil {
+			log.Printf("GetFileContents(%v, %q) failed: %v", n.mv, n.path, err)
 		}
-		n.haveFileContent = true
+		return nil, syscall.EIO
 	}
-
-	return readAtBytes(n.fileContent, dest, off), 0
+	return readAtBytes(contents, dest, off), 0
 }
 
 // readAtBytes returns the read result for reading up to len(dest) bytes

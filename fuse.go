@@ -60,6 +60,12 @@ func (f *FS) MountFUSE(mntPoint string, opt *MountOpts) (MountRunner, error) {
 			FsName:        "gomodfs",
 			DisableXAttrs: true,
 			Options:       []string{"ro"},
+
+			// As root, mount with mount(2) rather than the fusermount
+			// helper, which minimal systems such as CI VM images may
+			// not have. go-fuse falls back to fusermount if that fails.
+			// Only Linux and FreeBSD support it; elsewhere it's ignored.
+			DirectMount: os.Geteuid() == 0,
 		},
 	}
 

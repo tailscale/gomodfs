@@ -30,6 +30,19 @@ import (
 
 var debugFUSE = flag.Bool("debug-fuse", false, "verbose FUSE debugging")
 
+// runFUSETests is whether to run the tests that mount FUSE filesystems. They
+// only run by default on Linux: on macOS, mounting needs macFUSE, which
+// GitHub's runners don't have and which can prompt on developer machines.
+var runFUSETests = flag.Bool("run-fuse-tests", runtime.GOOS == "linux" || os.Getenv("RUN_FUSE_TESTS") == "1", "whether to run the FUSE tests; the default is true on Linux or with RUN_FUSE_TESTS=1")
+
+// skipUnlessFUSETests skips t unless runFUSETests is set.
+func skipUnlessFUSETests(t *testing.T) {
+	t.Helper()
+	if !*runFUSETests {
+		t.Skip("skipping FUSE test; set --run-fuse-tests or RUN_FUSE_TESTS=1 to run it")
+	}
+}
+
 var hitNetwork = flag.Bool("run-network-tests", os.Getenv("CI") == "true", "run network tests")
 
 func TestFilesystem(t *testing.T) {
@@ -190,6 +203,7 @@ func TestFilesystem(t *testing.T) {
 				Verbose: true,
 			}
 
+			skipUnlessFUSETests(t)
 			root := &moduleNameNode{
 				fs: mfs,
 			}
@@ -237,6 +251,7 @@ func TestFilesystem(t *testing.T) {
 // isn't available.
 func mountTestFUSE(t *testing.T, mfs *FS) string {
 	t.Helper()
+	skipUnlessFUSETests(t)
 	if _, err := os.Stat("/dev/fuse"); err != nil && runtime.GOOS == "linux" {
 		t.Skipf("no FUSE: %v", err)
 	}

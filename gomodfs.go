@@ -1055,6 +1055,11 @@ func (f *FS) StatusJSON() []byte {
 // A nil value is equivalent to the zero value.
 type MountOpts struct {
 	Debug bool // if true, enables debug logging
+
+	// AllowOther, for FUSE mounts, is whether users other than the one
+	// that mounted the filesystem may access it. Unless the mounting user
+	// is root, it requires "user_allow_other" in /etc/fuse.conf.
+	AllowOther bool
 }
 
 type MountRunner interface {

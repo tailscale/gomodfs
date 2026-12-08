@@ -37,6 +37,7 @@ var (
 	flagMemLimitMB = flag.Int64("mem-limit-mb", 0, "how many megabytes (MiB) of memory gomodfs can use to store file contents in memory; 0 means to use a default")
 	portmapper     = flag.Bool("portmapper", false, "if set, run rpcbind portmapper on TCP+UDP port 111 (needed for Windows NFS clients). For NFS mode only")
 	flagWinFSP     = flag.Bool("winfsp", false, "if set, use WinFSP on Windows")
+	flagAllowOther = flag.Bool("fuse-allow-other", os.Geteuid() == 0, "for FUSE mounts, let users other than the mounting user access the filesystem; unless root, it requires user_allow_other in /etc/fuse.conf")
 
 	// TODO: ideally auto-detect and remove this flag.
 	flagNFSForWindows = flag.Bool("nfs-for-windows-clients", runtime.GOOS == "windows", "if set, alter NFS server behavior for Windows clients (TODO: ideally auto-detect and remove this flag)")
@@ -209,7 +210,8 @@ func main() {
 		err = mfs.MountNFS(mntDir, nfsListenAddr)
 	} else {
 		mount, err = mfs.MountFUSE(mntDir, &gomodfs.MountOpts{
-			Debug: *verbose,
+			Debug:      *verbose,
+			AllowOther: *flagAllowOther,
 		})
 	}
 	if err != nil {

@@ -126,6 +126,75 @@ jobs:
         run: |
           go test -v ./testing/ci '-verify-used'
 
+  # GitHub's macOS runners have no FUSE kernel extension, so this is
+  # Linux-only.
+  fuse-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5
+        with:
+          go-version-file: go.mod
+
+      - name: install FUSE
+        run: |
+          sudo apt-get install -y fuse3
+
+      - name: build gomodfs
+        run: |
+          go build -o gomodfs.exe ./cmd/gomodfs
+
+      - name: "start gomodfs FUSE server"
+        run: |
+          mkdir -p $RUNNER_TEMP/gomodcache
+          go run ./testing/startgomodfs --fuse-mount=$RUNNER_TEMP/gomodcache
+
+      # This is after starting gomodfs, so that building startgomodfs
+      # doesn't use the module cache before it's mounted.
+      - name: set GOMODCACHE
+        run: |
+          echo "GOMODCACHE=$RUNNER_TEMP/gomodcache" >> $GITHUB_ENV
+
+      - name: "show mount"
+        run: |
+          findmnt $GOMODCACHE
+
+      - name: "show gomodfs status (1)"
+        run: |
+          cat $GOMODCACHE/.gomodfs-status
+
+      # so go.mod go version differences in testdata go.mod files don't
+      # cause Go to download different Go toolchains and fail to write
+      # to GOMODCACHE.
+      - name: disable GOTOOLCHAIN downloads
+        run: echo "GOTOOLCHAIN=local" >> $GITHUB_ENV
+
+      - name: "run go mod verify"
+        working-directory: testdata/exoticmod
+        run: go mod verify
+
+      # Tools such as goimports find packages by walking the module
+      # cache, so directories above module zip roots must list the
+      # modules that are known.
+      - name: "list GOMODCACHE directories"
+        run: |
+          ls -l $GOMODCACHE
+          ls $GOMODCACHE/golang.org/x | grep -x 'sys@v0.16.0'
+
+      - name: "show gomodfs status (2)"
+        run: |
+          cat $GOMODCACHE/.gomodfs-status
+
+      - name: "verify used"
+        run: |
+          go test -v ./testing/ci '-verify-used' '-relative-open'
+
+      - name: "show gomodfs log"
+        if: always()
+        run: |
+          cat gomodfs.log || true
+
   winfsp-test:
     runs-on: windows-latest
     steps:

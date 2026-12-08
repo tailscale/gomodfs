@@ -8,6 +8,7 @@
 package gomodfs
 
 import (
+	"bytes"
 	"errors"
 	"flag"
 	"fmt"
@@ -17,11 +18,13 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/hanwen/go-fuse/v2/fs"
 	"github.com/hanwen/go-fuse/v2/fuse"
+	"github.com/tailscale/gomodfs/store"
 	"github.com/tailscale/gomodfs/store/gitstore"
 )
 
@@ -266,6 +269,9 @@ func newOfflineTestFS(t *testing.T) *FS {
 	}
 }
 
+// TestFUSENotExist tests lookups that return ENOENT. Each must be of a name
+// that can never exist, since the kernel caches ENOENT results (see
+// NegativeTimeout in MountFUSE).
 func TestFUSENotExist(t *testing.T) {
 	mnt := mountTestFUSE(t, newOfflineTestFS(t))
 
@@ -323,6 +329,86 @@ func TestReadAtBytes(t *testing.T) {
 		}
 		if string(got) != tt.want {
 			t.Errorf("readAtBytes(off=%d, n=%d) = %q; want %q", tt.off, tt.n, got, tt.want)
+		}
+	}
+}
+
+// TestFUSEReadUsesFileCache tests that FUSE reads go through the FS's
+// file contents cache, which is bounded by FileCacheSize, rather than
+// each inode keeping its own copy.
+func TestFUSEReadUsesFileCache(t *testing.T) {
+	mfs := newOfflineTestFS(t)
+	cs := &getFileCountingStore{Store: mfs.Store}
+	mfs.Store = cs
+	mnt := mountTestFUSE(t, mfs)
+
+	const mem = "go4.org/mem@v0.0.0-20240501181205-ae6ca9944745"
+	got, err := os.ReadFile(filepath.Join(mnt, mem, "fold.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := cs.getFiles.Load(); n != 1 {
+		t.Errorf("store GetFile calls after FUSE read = %d; want 1", n)
+	}
+
+	mv := store.ModuleVersion{Module: "go4.org/mem", Version: "v0.0.0-20240501181205-ae6ca9944745"}
+	mh, err := mfs.getZipRoot(t.Context(), mv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cached, err := mfs.GetFileContents(t.Context(), mv, mh, "fold.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(cached, got) {
+		t.Errorf("GetFileContents and FUSE read differ")
+	}
+	if n := cs.getFiles.Load(); n != 1 {
+		t.Errorf("store GetFile calls after GetFileContents = %d; want 1 (cache hit)", n)
+	}
+}
+
+// failingTransport is an http.RoundTripper that fails all requests while
+// down is set and otherwise uses testDataTransport.
+type failingTransport struct {
+	down atomic.Bool
+}
+
+func (t *failingTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if t.down.Load() {
+		return nil, errors.New("network is down")
+	}
+	return testDataTransport{}.RoundTrip(r)
+}
+
+// TestFUSEFailedLookupNotCached tests that the kernel doesn't cache a
+// failed lookup of a module version, so that it's retried later. The
+// kernel caches ENOENT results (see NegativeTimeout in MountFUSE), so a
+// lookup that fails for a reason that might be transient must not return
+// ENOENT.
+func TestFUSEFailedLookupNotCached(t *testing.T) {
+	mfs := newOfflineTestFS(t)
+	tr := &failingTransport{}
+	tr.down.Store(true)
+	mfs.Client = &http.Client{Transport: tr}
+	mnt := mountTestFUSE(t, mfs)
+
+	for _, name := range []string{
+		"go4.org/mem@v0.0.0-20240501181205-ae6ca9944745/mem.go",
+		"cache/download/go4.org/mem/@v/v0.0.0-20240501181205-ae6ca9944745.mod",
+	} {
+		p := filepath.Join(mnt, name)
+		tr.down.Store(true)
+		_, err := os.Stat(p)
+		if err == nil {
+			t.Fatalf("Stat(%q) with network down succeeded", name)
+		}
+		if errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("Stat(%q) with network down = %v; want an error other than ENOENT", name, err)
+		}
+		tr.down.Store(false)
+		if _, err := os.Stat(p); err != nil {
+			t.Errorf("Stat(%q) after network back: %v", name, err)
 		}
 	}
 }

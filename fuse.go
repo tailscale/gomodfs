@@ -14,7 +14,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -335,15 +334,12 @@ func (n *pathUnderZipRoot) Readdir(ctx context.Context) (fs.DirStream, syscall.E
 	return &dirStream{ents: ents}, 0
 }
 
+// isReadonlyOpenFlags reports whether flags, from a FUSE open request, open
+// a file for reading only. Other flags are allowed, such as O_LARGEFILE, or
+// the kernel's FMODE_EXEC (0x20) when it opens a file to execute it.
 func isReadonlyOpenFlags(flags uint32) bool {
-	if flags == 0 {
-		return true
-	}
-	if runtime.GOOS == "linux" && flags == 0x8000 {
-		// Permit O_LARGEFILE on Linux.
-		return true
-	}
-	return false
+	return flags&syscall.O_ACCMODE == syscall.O_RDONLY &&
+		flags&(syscall.O_TRUNC|syscall.O_APPEND|syscall.O_CREAT) == 0
 }
 
 func (n *pathUnderZipRoot) Open(_ context.Context, flags uint32) (fs.FileHandle, uint32, syscall.Errno) {

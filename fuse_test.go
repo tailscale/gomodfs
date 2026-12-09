@@ -19,6 +19,7 @@ import (
 	"runtime"
 	"slices"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -281,6 +282,33 @@ func newOfflineTestFS(t *testing.T) *FS {
 		Store:  st,
 		Client: &http.Client{Transport: testDataTransport{}},
 		Logf:   t.Logf,
+	}
+}
+
+func TestIsReadonlyOpenFlags(t *testing.T) {
+	const (
+		oLargefile = 0x8000 // O_LARGEFILE on Linux amd64, in FUSE open requests
+		fmodeExec  = 0x20   // the kernel's FMODE_EXEC, when it opens a file to exec
+	)
+	tests := []struct {
+		name  string
+		flags uint32
+		want  bool
+	}{
+		{"rdonly", syscall.O_RDONLY, true},
+		{"largefile", oLargefile, true},
+		{"exec", oLargefile | fmodeExec, true},
+		{"nonblock", syscall.O_NONBLOCK, true},
+		{"wronly", syscall.O_WRONLY, false},
+		{"rdwr", syscall.O_RDWR, false},
+		{"trunc", syscall.O_TRUNC, false},
+		{"append", syscall.O_APPEND, false},
+		{"creat", syscall.O_CREAT, false},
+	}
+	for _, tt := range tests {
+		if got := isReadonlyOpenFlags(tt.flags); got != tt.want {
+			t.Errorf("%s: isReadonlyOpenFlags(%#x) = %v; want %v", tt.name, tt.flags, got, tt.want)
+		}
 	}
 }
 

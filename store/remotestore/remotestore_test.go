@@ -4,19 +4,26 @@
 package remotestore
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io/fs"
 	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/pierrec/lz4/v4"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/tailscale/gomodfs/store"
 )
 
@@ -290,4 +297,580 @@ func dirKeys(m map[string][]store.Dirent) []string {
 	}
 	slices.Sort(keys)
 	return keys
+}
+
+// lz4ModMap encodes fmap as LZ4-compressed JSON for test servers.
+func lz4ModMap(t *testing.T, fmap ModVersionMap) []byte {
+	t.Helper()
+	j, err := json.Marshal(fmap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	lw := lz4.NewWriter(&buf)
+	if _, err := lw.Write(j); err != nil {
+		t.Fatal(err)
+	}
+	if err := lw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+// hijackAndClose abruptly closes the client TCP connection to simulate a
+// transport error or server crash.
+func hijackAndClose(t *testing.T, w http.ResponseWriter) {
+	t.Helper()
+	hj, ok := w.(http.Hijacker)
+	if !ok {
+		t.Error("ResponseWriter does not implement http.Hijacker")
+		return
+	}
+	conn, _, err := hj.Hijack()
+	if err != nil {
+		t.Errorf("Hijack: %v", err)
+		return
+	}
+	conn.Close()
+}
+
+func TestRetrySuccessAfter5xxAndTransportErrors(t *testing.T) {
+	mv := store.ModuleVersion{Module: "example.com/m", Version: "v1.0.0"}
+	fileBody := "package m\n"
+	modBody := "module example.com/m\n"
+	infoBody := `{"Version":"v1.0.0"}`
+	ziphashBody := "h1:abc123\n"
+	modmapBytes := lz4ModMap(t, ModVersionMap{
+		"m.go": {Size: int64(len(fileBody)), Mode: 0644},
+	})
+
+	var mu sync.Mutex
+	attempts := map[string]int{}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := r.URL.Path
+		mu.Lock()
+		attempts[key]++
+		n := attempts[key]
+		mu.Unlock()
+
+		// Fail the first attempt with a dropped connection and the second with 503.
+		if n == 1 {
+			hijackAndClose(t, w)
+			return
+		}
+		if n == 2 {
+			http.Error(w, "temporarily unavailable", http.StatusServiceUnavailable)
+			return
+		}
+
+		switch {
+		case strings.HasPrefix(r.URL.Path, modmapPrefix):
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Content-Encoding", "lz4")
+			w.Write(modmapBytes)
+		case strings.HasPrefix(r.URL.Path, filePrefix):
+			w.Write([]byte(fileBody))
+		case strings.HasSuffix(r.URL.Path, ".mod"):
+			w.Write([]byte(modBody))
+		case strings.HasSuffix(r.URL.Path, ".info"):
+			w.Write([]byte(infoBody))
+		case strings.HasSuffix(r.URL.Path, ".ziphash"):
+			w.Write([]byte(ziphashBody))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	s := &Store{
+		BaseURL:             srv.URL,
+		PrefetchInFlight:    -1,
+		retryInitialBackoff: 5 * time.Millisecond,
+		retryMaxBackoff:     20 * time.Millisecond,
+	}
+	defer s.Close()
+
+	reg := prometheus.NewRegistry()
+	s.RegisterMetrics(reg)
+
+	ctx := t.Context()
+	mh, err := s.GetZipRoot(ctx, mv)
+	if err != nil {
+		t.Fatalf("GetZipRoot: %v", err)
+	}
+	gotFile, err := s.GetFile(ctx, mh, "m.go")
+	if err != nil {
+		t.Fatalf("GetFile: %v", err)
+	}
+	if string(gotFile) != fileBody {
+		t.Fatalf("GetFile = %q; want %q", gotFile, fileBody)
+	}
+	gotMod, err := s.GetModFile(ctx, mv)
+	if err != nil {
+		t.Fatalf("GetModFile: %v", err)
+	}
+	if string(gotMod) != modBody {
+		t.Fatalf("GetModFile = %q; want %q", gotMod, modBody)
+	}
+	gotInfo, err := s.GetInfoFile(ctx, mv)
+	if err != nil {
+		t.Fatalf("GetInfoFile: %v", err)
+	}
+	if string(gotInfo) != infoBody {
+		t.Fatalf("GetInfoFile = %q; want %q", gotInfo, infoBody)
+	}
+	gotHash, err := s.GetZipHash(ctx, mh)
+	if err != nil {
+		t.Fatalf("GetZipHash: %v", err)
+	}
+	if string(gotHash) != ziphashBody {
+		t.Fatalf("GetZipHash = %q; want %q", gotHash, ziphashBody)
+	}
+
+	// Five endpoints each failed twice and succeeded on the third attempt,
+	// so there should be 10 retries and 0 failures.
+	if got := s.MetricRetries.Value(); got != 10 {
+		t.Errorf("MetricRetries = %d; want 10", got)
+	}
+	if got := s.MetricFailures.Value(); got != 0 {
+		t.Errorf("MetricFailures = %d; want 0", got)
+	}
+
+	// Verify that Prometheus exposes the same counters.
+	mfs, err := reg.Gather()
+	if err != nil {
+		t.Fatalf("reg.Gather: %v", err)
+	}
+	gotProm := map[string]float64{}
+	for _, mf := range mfs {
+		if len(mf.GetMetric()) > 0 && mf.GetMetric()[0].GetCounter() != nil {
+			gotProm[mf.GetName()] = mf.GetMetric()[0].GetCounter().GetValue()
+		}
+	}
+	if gotProm["gomodfs_remotestore_retries"] != 10 {
+		t.Errorf("gomodfs_remotestore_retries = %v; want 10", gotProm["gomodfs_remotestore_retries"])
+	}
+	if gotProm["gomodfs_remotestore_failures"] != 0 {
+		t.Errorf("gomodfs_remotestore_failures = %v; want 0", gotProm["gomodfs_remotestore_failures"])
+	}
+}
+
+func TestRetry404And4xxNotRetried(t *testing.T) {
+	mv := store.ModuleVersion{Module: "example.com/m", Version: "v1.0.0"}
+	modmapBytes := lz4ModMap(t, ModVersionMap{
+		"missing-on-server.go": {Size: 10, Mode: 0644},
+	})
+
+	var reqs atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reqs.Add(1)
+		switch {
+		case r.URL.Path == modmapPrefix+"example.com/m/@v/v1.0.0":
+			w.Header().Set("Content-Encoding", "lz4")
+			w.Write(modmapBytes)
+		case strings.Contains(r.URL.Path, "badreq"):
+			http.Error(w, "bad request", http.StatusBadRequest)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	s := &Store{
+		BaseURL:             srv.URL,
+		PrefetchInFlight:    -1,
+		retryInitialBackoff: 5 * time.Millisecond,
+	}
+	defer s.Close()
+	ctx := t.Context()
+
+	// Populate the modmap for mv so we can test a 404 on file/.
+	mh, err := s.GetZipRoot(ctx, mv)
+	if err != nil {
+		t.Fatalf("GetZipRoot: %v", err)
+	}
+	reqs.Store(0)
+
+	// 404 on modmap/ must return ErrCacheMiss without retrying.
+	missingMV := store.ModuleVersion{Module: "example.com/missing", Version: "v1.0.0"}
+	if _, err := s.GetZipRoot(ctx, missingMV); !errors.Is(err, store.ErrCacheMiss) {
+		t.Fatalf("GetZipRoot(missing) = %v; want store.ErrCacheMiss", err)
+	}
+	// 404 on meta/ must return ErrCacheMiss without retrying.
+	if _, err := s.GetModFile(ctx, missingMV); !errors.Is(err, store.ErrCacheMiss) {
+		t.Fatalf("GetModFile(missing) = %v; want store.ErrCacheMiss", err)
+	}
+	// 404 on file/ must return os.ErrNotExist without retrying.
+	if _, err := s.GetFile(ctx, mh, "missing-on-server.go"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("GetFile(404) = %v; want os.ErrNotExist", err)
+	}
+	if got := reqs.Load(); got != 3 {
+		t.Errorf("404 requests hit server %d times; want 3", got)
+	}
+	if got := s.MetricRetries.Value(); got != 0 {
+		t.Errorf("MetricRetries after 404s = %d; want 0", got)
+	}
+	if got := s.MetricFailures.Value(); got != 0 {
+		t.Errorf("MetricFailures after 404s = %d; want 0", got)
+	}
+
+	// 400 Bad Request must not be retried, and counts as a failure.
+	badMV := store.ModuleVersion{Module: "example.com/badreq", Version: "v1.0.0"}
+	if _, err := s.GetModFile(ctx, badMV); err == nil {
+		t.Fatal("GetModFile(badreq) succeeded; want error")
+	}
+	if got := reqs.Load(); got != 4 {
+		t.Errorf("requests after 400 = %d; want 4", got)
+	}
+	if got := s.MetricRetries.Value(); got != 0 {
+		t.Errorf("MetricRetries after 400 = %d; want 0", got)
+	}
+	if got := s.MetricFailures.Value(); got != 1 {
+		t.Errorf("MetricFailures after 400 = %d; want 1", got)
+	}
+}
+
+func TestRetryMidStreamDisconnect(t *testing.T) {
+	mv := store.ModuleVersion{Module: "example.com/m", Version: "v1.0.0"}
+	wantFile := strings.Repeat("0123456789abcdef", 4096) // 64 KiB
+	modmapBytes := lz4ModMap(t, ModVersionMap{
+		"big.txt": {Size: int64(len(wantFile)), Mode: 0644},
+	})
+
+	var modmapCalls, fileCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasPrefix(r.URL.Path, modmapPrefix):
+			if modmapCalls.Add(1) == 1 {
+				// Write headers and partial body, then kill the TCP connection.
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Content-Encoding", "lz4")
+				w.Header().Set("Content-Length", strconv.Itoa(len(modmapBytes)))
+				w.Write(modmapBytes[:min(8, len(modmapBytes))])
+				w.(http.Flusher).Flush()
+				hijackAndClose(t, w)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Content-Encoding", "lz4")
+			w.Write(modmapBytes)
+		case strings.HasPrefix(r.URL.Path, filePrefix):
+			if fileCalls.Add(1) == 1 {
+				w.Header().Set("Content-Length", strconv.Itoa(len(wantFile)))
+				w.Write([]byte(wantFile[:128]))
+				w.(http.Flusher).Flush()
+				hijackAndClose(t, w)
+				return
+			}
+			w.Write([]byte(wantFile))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	s := &Store{
+		BaseURL:             srv.URL,
+		PrefetchInFlight:    -1,
+		retryInitialBackoff: 5 * time.Millisecond,
+	}
+	defer s.Close()
+
+	ctx := t.Context()
+	mh, err := s.GetZipRoot(ctx, mv)
+	if err != nil {
+		t.Fatalf("GetZipRoot: %v", err)
+	}
+	got, err := s.GetFile(ctx, mh, "big.txt")
+	if err != nil {
+		t.Fatalf("GetFile: %v", err)
+	}
+	if string(got) != wantFile {
+		t.Fatalf("GetFile returned %d bytes; want %d bytes matching wantFile", len(got), len(wantFile))
+	}
+	if got := s.MetricRetries.Value(); got != 2 {
+		t.Errorf("MetricRetries = %d; want 2", got)
+	}
+	if got := s.MetricFailures.Value(); got != 0 {
+		t.Errorf("MetricFailures = %d; want 0", got)
+	}
+}
+
+func TestRetryFailoverNewConnAndDNS(t *testing.T) {
+	for _, useHTTP2 := range []bool{false, true} {
+		name := "http1"
+		if useHTTP2 {
+			name = "http2"
+		}
+		t.Run(name, func(t *testing.T) {
+			var failA atomic.Bool
+			var hitsA, hitsB atomic.Int32
+
+			handlerA := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hitsA.Add(1)
+				if failA.Load() {
+					// Return an empty 503 so HTTP/1.1 would keep the connection
+					// alive if the client did not evict idle connections.
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				w.Write([]byte("from-A:" + r.URL.Path))
+			})
+			handlerB := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hitsB.Add(1)
+				w.Write([]byte("from-B:" + r.URL.Path))
+			})
+
+			var srvA, srvB *httptest.Server
+			var tr *http.Transport
+			var baseURL string
+			if useHTTP2 {
+				srvA = httptest.NewUnstartedServer(handlerA)
+				srvA.EnableHTTP2 = true
+				srvA.StartTLS()
+				defer srvA.Close()
+
+				srvB = httptest.NewUnstartedServer(handlerB)
+				srvB.EnableHTTP2 = true
+				srvB.StartTLS()
+				defer srvB.Close()
+
+				// Both test servers share the httptest TLS certificate (valid for 127.0.0.1).
+				tr = srvA.Client().Transport.(*http.Transport).Clone()
+				tr.TLSClientConfig = tr.TLSClientConfig.Clone()
+				tr.TLSClientConfig.ServerName = "127.0.0.1"
+				baseURL = "https://gomodfs.ci.internal"
+			} else {
+				srvA = httptest.NewServer(handlerA)
+				defer srvA.Close()
+
+				srvB = httptest.NewServer(handlerB)
+				defer srvB.Close()
+
+				tr = http.DefaultTransport.(*http.Transport).Clone()
+				baseURL = "http://gomodfs.ci.internal"
+			}
+
+			var targetAddr atomic.Value
+			targetAddr.Store(srvA.Listener.Addr().String())
+
+			var dialCount atomic.Int32
+			dialer := &net.Dialer{}
+			tr.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+				dialCount.Add(1)
+				return dialer.DialContext(ctx, network, targetAddr.Load().(string))
+			}
+
+			s := &Store{
+				BaseURL:             baseURL,
+				Client:              &http.Client{Transport: tr},
+				PrefetchInFlight:    -1,
+				retryInitialBackoff: 5 * time.Millisecond,
+			}
+			defer s.Close()
+
+			ctx := t.Context()
+			mv1 := store.ModuleVersion{Module: "example.com/m1", Version: "v1.0.0"}
+			got1, err := s.GetModFile(ctx, mv1)
+			if err != nil {
+				t.Fatalf("first GetModFile: %v", err)
+			}
+			if !strings.HasPrefix(string(got1), "from-A:") {
+				t.Fatalf("first GetModFile = %q; want from-A", got1)
+			}
+
+			// Switch replica A to return 503 and update DNS to point to replica B.
+			// The connection to replica A is still open and idle in the pool.
+			failA.Store(true)
+			targetAddr.Store(srvB.Listener.Addr().String())
+
+			mv2 := store.ModuleVersion{Module: "example.com/m2", Version: "v1.0.0"}
+			got2, err := s.GetModFile(ctx, mv2)
+			if err != nil {
+				t.Fatalf("second GetModFile after failover: %v", err)
+			}
+			if !strings.HasPrefix(string(got2), "from-B:") {
+				t.Fatalf("second GetModFile = %q; want from-B", got2)
+			}
+			if hitsB.Load() != 1 {
+				t.Errorf("replica B hits = %d; want 1", hitsB.Load())
+			}
+			if dialCount.Load() < 2 {
+				t.Errorf("dialCount = %d; want at least 2 (fresh dial on retry)", dialCount.Load())
+			}
+			if s.MetricRetries.Value() < 1 {
+				t.Errorf("MetricRetries = %d; want at least 1", s.MetricRetries.Value())
+			}
+			if s.MetricFailures.Value() != 0 {
+				t.Errorf("MetricFailures = %d; want 0", s.MetricFailures.Value())
+			}
+		})
+	}
+}
+
+func TestRetryPerAttemptTimeout(t *testing.T) {
+	// Server A hangs until the test finishes; server B responds immediately.
+	releaseHang := make(chan struct{})
+	defer close(releaseHang)
+
+	srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-releaseHang:
+		}
+	}))
+	defer srvA.Close()
+
+	srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("module example.com/m\n"))
+	}))
+	defer srvB.Close()
+
+	var dials atomic.Int32
+	dialer := &net.Dialer{}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		if dials.Add(1) == 1 {
+			return dialer.DialContext(ctx, network, srvA.Listener.Addr().String())
+		}
+		return dialer.DialContext(ctx, network, srvB.Listener.Addr().String())
+	}
+
+	s := &Store{
+		BaseURL:             "http://gomodfs.ci.internal",
+		Client:              &http.Client{Transport: tr},
+		AttemptTimeout:      60 * time.Millisecond,
+		retryInitialBackoff: 5 * time.Millisecond,
+	}
+	defer s.Close()
+
+	mv := store.ModuleVersion{Module: "example.com/m", Version: "v1.0.0"}
+	got, err := s.GetModFile(t.Context(), mv)
+	if err != nil {
+		t.Fatalf("GetModFile: %v", err)
+	}
+	if string(got) != "module example.com/m\n" {
+		t.Fatalf("GetModFile = %q; want module example.com/m", got)
+	}
+	if s.MetricRetries.Value() != 1 {
+		t.Errorf("MetricRetries = %d; want 1", s.MetricRetries.Value())
+	}
+	if s.MetricFailures.Value() != 0 {
+		t.Errorf("MetricFailures = %d; want 0", s.MetricFailures.Value())
+	}
+}
+
+func TestRetryStopsOnContextDone(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		http.Error(w, "down", http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+
+	s := &Store{
+		BaseURL:             srv.URL,
+		retryInitialBackoff: 10 * time.Millisecond,
+		retryMaxBackoff:     20 * time.Millisecond,
+	}
+	defer s.Close()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 80*time.Millisecond)
+	defer cancel()
+
+	mv := store.ModuleVersion{Module: "example.com/m", Version: "v1.0.0"}
+	_, err := s.GetModFile(ctx, mv)
+	if err == nil {
+		t.Fatal("GetModFile succeeded; want error")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("GetModFile error = %v; want context.DeadlineExceeded", err)
+	}
+	if hits.Load() < 2 {
+		t.Errorf("server hits = %d; want at least 2 attempts", hits.Load())
+	}
+	if s.MetricRetries.Value() < 1 {
+		t.Errorf("MetricRetries = %d; want at least 1", s.MetricRetries.Value())
+	}
+	if s.MetricFailures.Value() != 1 {
+		t.Errorf("MetricFailures = %d; want 1", s.MetricFailures.Value())
+	}
+}
+
+func TestPrefetchDoesNotRetry(t *testing.T) {
+	mv := store.ModuleVersion{Module: "example.com/m", Version: "v1.0.0"}
+	modmapBytes := lz4ModMap(t, ModVersionMap{
+		"a.go": {Size: 9, Mode: 0644},
+		"b.go": {Size: 9, Mode: 0644},
+	})
+
+	var bCalls atomic.Int32
+	var allowB atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasPrefix(r.URL.Path, modmapPrefix):
+			w.Header().Set("Content-Encoding", "lz4")
+			w.Write(modmapBytes)
+		case strings.HasPrefix(r.URL.Path, filePrefix):
+			p := r.URL.Query().Get("path")
+			if p == "b.go" {
+				n := bCalls.Add(1)
+				if !allowB.Load() || n == 2 {
+					http.Error(w, "unavailable", http.StatusServiceUnavailable)
+					return
+				}
+				w.Write([]byte("package b"))
+				return
+			}
+			w.Write([]byte("package a"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	s := &Store{
+		BaseURL:             srv.URL,
+		retryInitialBackoff: 5 * time.Millisecond,
+	}
+	defer s.Close()
+
+	ctx := t.Context()
+	mh, err := s.GetZipRoot(ctx, mv)
+	if err != nil {
+		t.Fatalf("GetZipRoot: %v", err)
+	}
+	if _, err := s.GetFile(ctx, mh, "a.go"); err != nil {
+		t.Fatalf("GetFile(a.go): %v", err)
+	}
+	s.prefetchWG.Wait()
+
+	// The background prefetch of b.go must make only one attempt and must not
+	// count toward foreground retry or failure metrics.
+	if got := bCalls.Load(); got != 1 {
+		t.Errorf("prefetch calls for b.go = %d; want 1", got)
+	}
+	if got := s.MetricRetries.Value(); got != 0 {
+		t.Errorf("MetricRetries after prefetch failure = %d; want 0", got)
+	}
+	if got := s.MetricFailures.Value(); got != 0 {
+		t.Errorf("MetricFailures after prefetch failure = %d; want 0", got)
+	}
+
+	// A foreground GetFile of b.go fails once more (call 2) and retries (call 3).
+	allowB.Store(true)
+	got, err := s.GetFile(ctx, mh, "b.go")
+	if err != nil {
+		t.Fatalf("GetFile(b.go): %v", err)
+	}
+	if string(got) != "package b" {
+		t.Fatalf("GetFile(b.go) = %q; want %q", got, "package b")
+	}
+	if got := s.MetricRetries.Value(); got != 1 {
+		t.Errorf("MetricRetries after foreground retry = %d; want 1", got)
+	}
+	if got := s.MetricFailures.Value(); got != 0 {
+		t.Errorf("MetricFailures = %d; want 0", got)
+	}
 }

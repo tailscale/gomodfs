@@ -16,7 +16,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/tailscale/gomodfs/internal/synthzip"
@@ -187,7 +186,7 @@ func (pfs *fspFS) Stat(name string) (fi os.FileInfo, retErr error) {
 			if errors.Is(err, synthzip.ErrTooLarge) {
 				return nil, os.ErrNotExist // see getZipArchive
 			}
-			return nil, syscall.EIO
+			return nil, windows.STATUS_IO_DEVICE_ERROR
 		}
 		return regFileInfo{name: name, size: size}, nil
 	}
@@ -201,7 +200,8 @@ func (pfs *fspFS) Stat(name string) (fi os.FileInfo, retErr error) {
 
 	mh, err := d.fs.getZipRoot(ctx, dp.ModVersion)
 	if err != nil {
-		return nil, err
+		log.Printf("Failed to get zip root for %v: %v", dp.ModVersion, err)
+		return nil, windows.STATUS_IO_DEVICE_ERROR
 	}
 	spSS := d.fs.Stats.StartSpan("fsp.Stat/Store.Stat")
 	fi, err = d.fs.Store.Stat(ctx, mh, dp.Path)
@@ -212,7 +212,7 @@ func (pfs *fspFS) Stat(name string) (fi os.FileInfo, retErr error) {
 		}
 		log.Printf("Failed to get file %q in zip for %v: %v", dp.Path, dp.ModVersion, err)
 		spSS.End(err)
-		return nil, err
+		return nil, windows.STATUS_IO_DEVICE_ERROR
 	}
 	spSS.End(nil)
 	return fi, nil
@@ -298,7 +298,7 @@ func (pfs *fspFS) OpenFile(name string, flag int, perm os.FileMode) (retFile gof
 				if errors.Is(err, synthzip.ErrTooLarge) {
 					return nil, os.ErrNotExist // see getZipArchive
 				}
-				return nil, syscall.EIO
+				return nil, windows.STATUS_IO_DEVICE_ERROR
 			}
 			return &winFSPRegularFile{
 				fi: regFileInfo{
@@ -312,7 +312,7 @@ func (pfs *fspFS) OpenFile(name string, flag int, perm os.FileMode) (retFile gof
 		sp.End(err)
 		if err != nil {
 			log.Printf("Failed to get %s file for %v: %v", dp.CacheDownloadFileExt, dp.ModVersion, err)
-			return nil, syscall.EIO
+			return nil, windows.STATUS_IO_DEVICE_ERROR
 		}
 		return newFWPFileFromContents(name, v), nil
 	}
@@ -324,18 +324,27 @@ func (pfs *fspFS) OpenFile(name string, flag int, perm os.FileMode) (retFile gof
 
 	mh, err := d.fs.getZipRoot(ctx, dp.ModVersion)
 	if err != nil {
-		return nil, err
+		log.Printf("Failed to get zip root for %v: %v", dp.ModVersion, err)
+		return nil, windows.STATUS_IO_DEVICE_ERROR
 	}
 	fi, err := d.fs.Store.Stat(ctx, mh, dp.Path)
 	if err != nil {
-		return nil, err
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, os.ErrNotExist
+		}
+		log.Printf("Failed to stat %q in %v: %v", dp.Path, dp.ModVersion, err)
+		return nil, windows.STATUS_IO_DEVICE_ERROR
 	}
 	if fi.IsDir() {
 		spanRD := d.fs.Stats.StartSpan("fsp.OpenFile-Readdir")
 		ents, err := d.fs.Store.Readdir(ctx, mh, dp.Path)
 		spanRD.End(err)
 		if err != nil {
-			return nil, err
+			if errors.Is(err, os.ErrNotExist) {
+				return nil, os.ErrNotExist
+			}
+			log.Printf("Failed to readdir %q in %v: %v", dp.Path, dp.ModVersion, err)
+			return nil, windows.STATUS_IO_DEVICE_ERROR
 		}
 		return wdDir{pathInZip: dp.Path, baseName: base, ents: ents}, nil
 	}
@@ -347,7 +356,11 @@ func (pfs *fspFS) OpenFile(name string, flag int, perm os.FileMode) (retFile gof
 			sp := d.fs.Stats.StartSpan("fsp.ReadAt-GetFile")
 			contents, err := d.fs.GetFileContents(ctx, dp.ModVersion, mh, dp.Path)
 			sp.End(err)
-			return contents, err
+			if err != nil {
+				log.Printf("Failed to read file %q in %v: %v", dp.Path, dp.ModVersion, err)
+				return nil, windows.STATUS_IO_DEVICE_ERROR
+			}
+			return contents, nil
 		},
 	}, nil
 }
@@ -441,6 +454,9 @@ func (f *winFSPRegularFile) ReadAt(p []byte, off int64) (n int, err error) {
 		n, err = f.ra.ReadAt(p, off)
 		if err == io.EOF && n > 0 {
 			err = nil
+		}
+		if err != nil && err != io.EOF {
+			return n, windows.STATUS_IO_DEVICE_ERROR
 		}
 		return n, err
 	}

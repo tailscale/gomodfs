@@ -7,11 +7,14 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"iter"
 	"maps"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path"
@@ -20,11 +23,16 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/tailscale/gomodfs/store"
 	"github.com/tailscale/gomodfs/store/gitstore"
+	"github.com/tailscale/gomodfs/store/remotestore"
+	"github.com/tailscale/gomodfs/temp-dev-fork/willscott/go-nfs"
+	nfsc "github.com/willscott/go-nfs-client/nfs"
+	"github.com/willscott/go-nfs-client/nfs/rpc"
 )
 
 var testDataFiles = map[string]string{
@@ -531,4 +539,148 @@ func TestNFSReadDir(t *testing.T) {
 	h2 := testNFSHandler(t, gitCacheDir)
 	wantReadDir(t, h2, "", []string{statusFile, "cache", openSetFile.Name(), "github.com", "go4.org", go4root})
 	wantReadDir(t, h2, "github.com/!azure/azure-sdk-for-go/sdk", []string{openSetFile.Name(), "azcore@v1.11.0"})
+}
+
+// TestNFSStoreFailureNotNoEnt tests that when the remote store fails after
+// retries are exhausted, NFS LOOKUP and READ return NFS3ERR_IO rather than
+// NFS3ERR_NOENT, so that NFS clients do not cache the failure as a negative
+// dentry. Definitive non-existent paths must still return NFS3ERR_NOENT.
+func TestNFSStoreFailureNotNoEnt(t *testing.T) {
+	gs := &gitstore.Storage{GitRepo: testGitDir(t)}
+	addStopGitStoreCleanup(t, gs)
+	serverFS := &FS{
+		Store:  gs,
+		Client: &http.Client{Transport: testDataTransport{}},
+		Logf:   t.Logf,
+	}
+	storeHandler := remotestore.Handler(serverFS)
+
+	var down atomic.Bool
+	down.Store(true)
+	storeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if down.Load() {
+			http.Error(w, "store down", http.StatusServiceUnavailable)
+			return
+		}
+		storeHandler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(storeSrv.Close)
+
+	remote := &remotestore.Store{
+		BaseURL:          storeSrv.URL,
+		PrefetchInFlight: -1,
+		RetryTimeout:     -1, // fail immediately to test post-retry NFS error mapping
+	}
+	t.Cleanup(func() { remote.Close() })
+
+	clientFS := &FS{
+		Store:    remote,
+		ReadOnly: true,
+		Logf:     t.Logf,
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go (&nfs.Server{Handler: clientFS.NFSHandler()}).Serve(ln)
+
+	// go-nfs-client's DialTCP binds a random ephemeral source port, which can
+	// collide with an existing local socket. Retry on bind conflicts.
+	var rpcConn *rpc.Client
+	for range 10 {
+		rpcConn, err = rpc.DialTCP(ln.Addr().Network(), ln.Addr().String(), false)
+		if err == nil {
+			break
+		}
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { rpcConn.Close() })
+
+	var mounter nfsc.Mount
+	mounter.Client = rpcConn
+	target, err := mounter.Mount("/", rpc.AuthNull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = mounter.Unmount() })
+
+	wantNFSIO := func(path string) {
+		t.Helper()
+		_, _, err := target.Lookup(path)
+		if err == nil {
+			t.Fatalf("Lookup(%q) while store down succeeded; want NFS3ERR_IO", path)
+		}
+		if errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("Lookup(%q) while store down returned NFS3ERR_NOENT; must not be negative-cacheable", path)
+		}
+		var nfsErr *nfsc.Error
+		if !errors.As(err, &nfsErr) || nfsErr.ErrorNum != uint32(nfs.NFSStatusIO) {
+			t.Fatalf("Lookup(%q) while store down = %v; want NFS3ERR_IO (%d)", path, err, nfs.NFSStatusIO)
+		}
+	}
+
+	const (
+		modDir  = "go4.org/mem@v0.0.0-20240501181205-ae6ca9944745"
+		modFile = "cache/download/go4.org/mem/@v/v0.0.0-20240501181205-ae6ca9944745.mod"
+	)
+
+	// While the remote store is down, lookups of module directories and
+	// metadata files must return NFS3ERR_IO, not NFS3ERR_NOENT.
+	wantNFSIO(modDir)
+	wantNFSIO(modFile)
+
+	// Paths that can never exist still return NFS3ERR_NOENT even when the store is down.
+	if _, _, err := target.Lookup(".git"); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("Lookup(.git) = %v; want NFS3ERR_NOENT", err)
+	}
+
+	// Bring the store back up and verify that lookups and reads now succeed.
+	down.Store(false)
+	if _, _, err := target.Lookup(modDir); err != nil {
+		t.Fatalf("Lookup(%q) after store recovery: %v", modDir, err)
+	}
+	if _, _, err := target.Lookup(modFile); err != nil {
+		t.Fatalf("Lookup(%q) after store recovery: %v", modFile, err)
+	}
+
+	// A nonexistent file inside an existing module version is definitive and
+	// must return NFS3ERR_NOENT.
+	if _, _, err := target.Lookup(modDir + "/no-such-file.go"); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("Lookup(no-such-file.go) = %v; want NFS3ERR_NOENT", err)
+	}
+
+	// If the store goes down again after the modmap is cached, reading an
+	// uncached file must also return NFS3ERR_IO rather than NFS3ERR_NOENT.
+	down.Store(true)
+	f, err := target.Open(modDir + "/mem.go")
+	if err != nil {
+		t.Fatalf("Open(mem.go): %v", err)
+	}
+	defer f.Close()
+	buf := make([]byte, 64)
+	_, err = f.Read(buf)
+	if err == nil {
+		t.Fatal("Read(mem.go) while store down succeeded; want NFS3ERR_IO")
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Read(mem.go) while store down returned NFS3ERR_NOENT; want NFS3ERR_IO")
+	}
+	var nfsErr *nfsc.Error
+	if !errors.As(err, &nfsErr) || nfsErr.ErrorNum != uint32(nfs.NFSStatusIO) {
+		t.Fatalf("Read(mem.go) while store down = %v; want NFS3ERR_IO (%d)", err, nfs.NFSStatusIO)
+	}
+
+	// Once the store comes back up, reading the file succeeds.
+	down.Store(false)
+	n, err := f.Read(buf)
+	if err != nil {
+		t.Fatalf("Read(mem.go) after store recovery: %v", err)
+	}
+	if n == 0 {
+		t.Fatal("Read(mem.go) returned 0 bytes")
+	}
 }

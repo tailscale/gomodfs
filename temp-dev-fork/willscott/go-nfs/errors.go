@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"os"
 )
 
 // RPCError provides the error interface for errors thrown by
@@ -208,10 +209,11 @@ func (s *StatusErrorWithBody) MarshalBinary() (data []byte, err error) {
 	return append(head, s.Body...), err
 }
 
-// errFormatterWithBody appends a provided body to errors
+// errFormatterWithBody appends a provided body to errors.
 func errFormatterWithBody(body []byte) func(err error) RPCError {
 	return func(err error) RPCError {
-		if nerr, ok := err.(*NFSStatusError); ok {
+		var nerr *NFSStatusError
+		if errors.As(err, &nerr) {
 			return &StatusErrorWithBody{*nerr, body[:]}
 		}
 		var rErr RPCError
@@ -220,6 +222,31 @@ func errFormatterWithBody(body []byte) func(err error) RPCError {
 		}
 		return &ResponseCodeSystemError{}
 	}
+}
+
+// statusError returns err as an *NFSStatusError if it already wraps one,
+// or wraps it with fallback otherwise.
+func statusError(err error, fallback NFSStatus) *NFSStatusError {
+	var nfsErr *NFSStatusError
+	if errors.As(err, &nfsErr) {
+		return nfsErr
+	}
+	return &NFSStatusError{fallback, err}
+}
+
+// lookupStatusError converts an error from Lstat into an *NFSStatusError.
+// It preserves any wrapped *NFSStatusError, maps os.ErrNotExist to
+// NFSStatusNoEnt, and maps other errors to NFSStatusIO so that clients do not
+// cache backend failures as negative entries.
+func lookupStatusError(err error) *NFSStatusError {
+	var nfsErr *NFSStatusError
+	if errors.As(err, &nfsErr) {
+		return nfsErr
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return &NFSStatusError{NFSStatusNoEnt, err}
+	}
+	return &NFSStatusError{NFSStatusIO, err}
 }
 
 var (

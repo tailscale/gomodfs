@@ -48,7 +48,7 @@ func onReadDirPlus(ctx context.Context, w *response, userHandle Handler) error {
 
 	fs, p, err := userHandle.FromHandle(obj.Handle)
 	if err != nil {
-		return &NFSStatusError{NFSStatusStale, err}
+		return statusError(err, NFSStatusStale)
 	}
 
 	contents, verifier, err := getDirListingWithVerifier(userHandle, obj.Handle, obj.CookieVerif)

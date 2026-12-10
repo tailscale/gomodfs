@@ -43,10 +43,7 @@ func onRead(ctx context.Context, w *response, userHandle Handler) error {
 	if rh, ok := userHandle.(ReadHandler); ok {
 		nres, err := rh.OnNFSRead(ctx, obj.Handle, obj.Offset, obj.Count)
 		if err != nil {
-			if _, ok := err.(*NFSStatusError); ok {
-				return err
-			}
-			return &NFSStatusError{NFSStatusServerFault, err}
+			return statusError(err, NFSStatusServerFault)
 		}
 		resp.Count = uint32(len(nres.Data))
 		resp.Data = nres.Data
@@ -73,7 +70,7 @@ func onRead(ctx context.Context, w *response, userHandle Handler) error {
 
 	fs, path, err := userHandle.FromHandle(obj.Handle)
 	if err != nil {
-		return &NFSStatusError{NFSStatusStale, err}
+		return statusError(err, NFSStatusStale)
 	}
 
 	fh, err := fs.Open(fs.Join(path...))

@@ -16,7 +16,7 @@ func onReadLink(ctx context.Context, w *response, userHandle Handler) error {
 	}
 	fs, path, err := userHandle.FromHandle(handle)
 	if err != nil {
-		return &NFSStatusError{NFSStatusStale, err}
+		return statusError(err, NFSStatusStale)
 	}
 
 	out, err := fs.Readlink(fs.Join(path...))

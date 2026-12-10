@@ -11,8 +11,8 @@ import (
 	dto "github.com/prometheus/client_model/go"
 )
 
-// RegisterMetrics registers the FS's expvar.Int fields and other stats as
-// Prometheus metrics in the provided registry.
+// RegisterMetrics registers the FS's expvar.Int fields and any store metrics
+// as Prometheus metrics in the provided registry.
 func (fs *FS) RegisterMetrics(reg *prometheus.Registry) {
 	rv := reflect.ValueOf(fs).Elem()
 	t := rv.Type()
@@ -47,6 +47,9 @@ func (fs *FS) RegisterMetrics(reg *prometheus.Registry) {
 		}
 	}
 
+	if mr, ok := fs.Store.(interface{ RegisterMetrics(*prometheus.Registry) }); ok {
+		mr.RegisterMetrics(reg)
+	}
 }
 
 // expvarCounterMetric is a Prometheus counter metric backed by an expvar.Int.

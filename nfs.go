@@ -18,7 +18,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/go-git/go-billy/v5"
@@ -179,11 +178,17 @@ func (b billyFS) ReadDir(path string) ([]os.FileInfo, error) {
 	ctx := context.TODO()
 	mh, err := b.fs.getZipRoot(ctx, mp.ModVersion)
 	if err != nil {
-		return nil, err
+		return nil, storeNFSError(err)
 	}
 	spanRD := b.fs.Stats.StartSpan("nfs.Readdir")
 	ents, err := b.fs.Store.Readdir(ctx, mh, mp.Path)
 	spanRD.End(err)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, os.ErrNotExist
+		}
+		return nil, storeNFSError(err)
+	}
 
 	ret := make([]os.FileInfo, len(ents))
 	for i, ent := range ents {
@@ -250,7 +255,7 @@ func (b billyFS) Lstat(filename string) (os.FileInfo, error) {
 			if errors.Is(err, synthzip.ErrTooLarge) {
 				return nil, os.ErrNotExist // see getZipArchive
 			}
-			return nil, syscall.EIO
+			return nil, storeNFSError(err)
 		}
 		return regFileInfo{name: filepath.Base(filename), size: size}, nil
 	}
@@ -262,7 +267,7 @@ func (b billyFS) Lstat(filename string) (os.FileInfo, error) {
 
 	mh, err := b.fs.getZipRoot(ctx, mp.ModVersion)
 	if err != nil {
-		return nil, err
+		return nil, storeNFSError(err)
 	}
 
 	spSS := b.fs.Stats.StartSpan("nfs.Lstat/Store.Stat")
@@ -274,7 +279,7 @@ func (b billyFS) Lstat(filename string) (os.FileInfo, error) {
 		}
 		b.fs.logf("Failed to get file %q in zip for %v: %v", mp.Path, mp.ModVersion, err)
 		spSS.End(err)
-		return nil, err
+		return nil, storeNFSError(err)
 	}
 	spSS.End(nil)
 	return fi, nil
@@ -396,6 +401,20 @@ func staleErr(err error) error {
 	}
 }
 
+// storeNFSError wraps a backend store failure as NFSStatusIO unless err
+// already wraps an *nfs.NFSStatusError. NFS clients do not cache NFSStatusIO
+// as a negative entry.
+func storeNFSError(err error) error {
+	var nfsErr *nfs.NFSStatusError
+	if errors.As(err, &nfsErr) {
+		return nfsErr
+	}
+	return &nfs.NFSStatusError{
+		NFSStatus:  nfs.NFSStatusIO,
+		WrappedErr: err,
+	}
+}
+
 // should return [staleErr] on a non-I/O-error-related miss.
 func (h *NFSHandler) fromHandle(handle handle) (ret handleTarget, err error) {
 	var zero handleTarget
@@ -437,7 +456,7 @@ func (h *NFSHandler) fromHandle(handle handle) (ret handleTarget, err error) {
 	// If we have a module version hash, we need to find the corresponding module version.
 	mv, err := h.fs.moduleVersionWithHash(modVerHash)
 	if err != nil {
-		return zero, err
+		return zero, storeNFSError(err)
 	}
 	if !mv.IsValid() {
 		h.fs.logf("miss mapping NFS handle %02x back to a module version", handle)
@@ -463,14 +482,17 @@ func (h *NFSHandler) fromHandle(handle handle) (ret handleTarget, err error) {
 	mh, err := h.fs.Store.GetZipRoot(ctx, mv)
 	if err != nil {
 		h.fs.logf("GetZipRoot error for %v: %v", mv, err)
-		return zero, errors.New("unknown module version in handle")
+		if errors.Is(err, store.ErrCacheMiss) {
+			return zero, staleErr(fmt.Errorf("unknown module version in handle: %w", err))
+		}
+		return zero, storeNFSError(err)
 	}
 
 	for pathRes := range h.fs.walkStoreModulePaths(ctx, mh) {
 		path, err := pathRes.Value()
 		if err != nil {
 			h.fs.logf("error getting path from walkStoreModulePaths: %v", err)
-			break
+			return zero, storeNFSError(err)
 		}
 		hash := mkPathHash(path)
 		if hash == wantFileHash {
@@ -536,13 +558,17 @@ func (n *NFSHandler) OnNFSRead(ctx context.Context, handleb []byte, offset uint6
 
 	contents, attr, err := n.getFileContents(ctx, handle)
 	if err != nil {
-		if os.IsNotExist(err) {
+		var nfsErr *nfs.NFSStatusError
+		if errors.As(err, &nfsErr) {
+			return nil, nfsErr
+		}
+		if errors.Is(err, os.ErrNotExist) {
 			return nil, &nfs.NFSStatusError{
 				NFSStatus:  nfs.NFSStatusNoEnt,
 				WrappedErr: err,
 			}
 		}
-		return nil, err
+		return nil, storeNFSError(err)
 	}
 
 	res := &nfs.NFSReadResult{
@@ -566,6 +592,10 @@ func (n *NFSHandler) OnNFSRead(ctx context.Context, handleb []byte, offset uint6
 func (n *NFSHandler) readZip(ctx context.Context, h handle, offset uint64, count uint32) (*nfs.NFSReadResult, error) {
 	ht, err := n.fromHandle(h)
 	if err != nil {
+		var nfsErr *nfs.NFSStatusError
+		if errors.As(err, &nfsErr) {
+			return nil, nfsErr
+		}
 		return nil, &nfs.NFSStatusError{
 			NFSStatus:  nfs.NFSStatusStale,
 			WrappedErr: err,
@@ -573,20 +603,20 @@ func (n *NFSHandler) readZip(ctx context.Context, h handle, offset uint64, count
 	}
 	archive, err := n.fs.getZipArchive(ctx, parsePath(ht.path).ModVersion)
 	if err != nil {
-		if os.IsNotExist(err) || errors.Is(err, synthzip.ErrTooLarge) {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, synthzip.ErrTooLarge) {
 			return nil, &nfs.NFSStatusError{
 				NFSStatus:  nfs.NFSStatusNoEnt,
 				WrappedErr: err,
 			}
 		}
-		return nil, err
+		return nil, storeNFSError(err)
 	}
 	size := uint64(archive.Size())
 	offset = min(offset, size)
 	buf := make([]byte, min(uint64(count), 16<<20, size-offset))
 	nr, err := archive.ReadAt(buf, int64(offset))
 	if err != nil && err != io.EOF {
-		return nil, err
+		return nil, storeNFSError(err)
 	}
 	attr := regFileAttr(ht.path)
 	attr.Filesize = size
@@ -616,6 +646,10 @@ func (n *NFSHandler) getFileContents(ctx context.Context, h handle) ([]byte, *nf
 
 	ht, err := n.fromHandle(h)
 	if err != nil {
+		var nfsErr *nfs.NFSStatusError
+		if errors.As(err, &nfsErr) {
+			return nil, nil, nfsErr
+		}
 		n.fs.logf("TODO: NFS FromHandle error for %02x: %v", h, err)
 		return nil, nil, &nfs.NFSStatusError{
 			NFSStatus:  nfs.NFSStatusStale,

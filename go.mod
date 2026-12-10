@@ -1,6 +1,6 @@
 module github.com/tailscale/gomodfs
 
-go 1.25.1
+go 1.26.0
 
 require (
 	github.com/bradfitz/parentdeath v0.0.0-20260315043412-764506aeb900

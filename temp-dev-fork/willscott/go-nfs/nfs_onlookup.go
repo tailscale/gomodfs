@@ -36,11 +36,14 @@ func onLookup(ctx context.Context, w *response, userHandle Handler) error {
 
 	fs, p, err := userHandle.FromHandle(obj.Handle)
 	if err != nil {
-		return &NFSStatusError{NFSStatusStale, err}
+		return statusError(err, NFSStatusStale)
 	}
 	dirInfo, err := fs.Lstat(fs.Join(p...))
-	if err != nil || !dirInfo.IsDir() {
-		return &NFSStatusError{NFSStatusNotDir, err}
+	if err != nil {
+		return lookupStatusError(err)
+	}
+	if !dirInfo.IsDir() {
+		return &NFSStatusError{NFSStatusNotDir, nil}
 	}
 
 	// Special cases for "." and ".."
@@ -72,7 +75,7 @@ func onLookup(ctx context.Context, w *response, userHandle Handler) error {
 
 	reqPath := append(p, string(obj.Filename))
 	if _, err = fs.Lstat(fs.Join(reqPath...)); err != nil {
-		return &NFSStatusError{NFSStatusNoEnt, os.ErrNotExist}
+		return lookupStatusError(err)
 	}
 
 	newHandle := userHandle.ToHandle(fs, reqPath)

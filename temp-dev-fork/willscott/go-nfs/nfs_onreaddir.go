@@ -5,11 +5,13 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"io"
 	"io/fs"
 	"os"
 	"path"
 	"sort"
+	"syscall"
 
 	"github.com/willscott/go-nfs-client/nfs/xdr"
 )
@@ -55,7 +57,7 @@ func onReadDir(ctx context.Context, w *response, userHandle Handler) error {
 
 	fs, p, err := userHandle.FromHandle(obj.Handle)
 	if err != nil {
-		return &NFSStatusError{NFSStatusStale, err}
+		return statusError(err, NFSStatusStale)
 	}
 
 	contents, verifier, err := getDirListingWithVerifier(userHandle, obj.Handle, obj.CookieVerif)
@@ -154,7 +156,7 @@ func getDirListingWithVerifier(userHandle Handler, fsHandle []byte, verifier uin
 	// figure out what directory it is.
 	fs, p, err := userHandle.FromHandle(fsHandle)
 	if err != nil {
-		return nil, 0, &NFSStatusError{NFSStatusStale, err}
+		return nil, 0, statusError(err, NFSStatusStale)
 	}
 
 	path := fs.Join(p...)
@@ -168,10 +170,20 @@ func getDirListingWithVerifier(userHandle Handler, fsHandle []byte, verifier uin
 	// load the entries.
 	contents, err := fs.ReadDir(path)
 	if err != nil {
+		var nfsErr *NFSStatusError
+		if errors.As(err, &nfsErr) {
+			return nil, 0, nfsErr
+		}
 		if os.IsPermission(err) {
 			return nil, 0, &NFSStatusError{NFSStatusAccess, err}
 		}
-		return nil, 0, &NFSStatusError{NFSStatusNotDir, err}
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, 0, &NFSStatusError{NFSStatusNoEnt, err}
+		}
+		if errors.Is(err, syscall.ENOTDIR) {
+			return nil, 0, &NFSStatusError{NFSStatusNotDir, err}
+		}
+		return nil, 0, &NFSStatusError{NFSStatusIO, err}
 	}
 
 	sort.Slice(contents, func(i, j int) bool {

@@ -16,7 +16,7 @@ func onAccess(ctx context.Context, w *response, userHandle Handler) error {
 	}
 	fs, path, err := userHandle.FromHandle(roothandle)
 	if err != nil {
-		return &NFSStatusError{NFSStatusStale, err}
+		return statusError(err, NFSStatusStale)
 	}
 	mask, err := xdr.ReadUint32(w.req.Body)
 	if err != nil {

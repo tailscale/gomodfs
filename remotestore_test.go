@@ -4,14 +4,21 @@
 package gomodfs
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strconv"
+	"strings"
+	"sync/atomic"
 	"testing"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/tailscale/gomodfs/store"
 	"github.com/tailscale/gomodfs/store/gitstore"
 	"github.com/tailscale/gomodfs/store/remotestore"
@@ -158,14 +165,15 @@ func TestRemoteStore(t *testing.T) {
 		t.Fatal("second GetZipRoot returned different handle; expected cache hit")
 	}
 
-	// Test unknown module returns ErrCacheMiss.
+	// Test unknown module returns ErrCacheMiss when the server is read-only.
+	serverFS.ReadOnly = true
 	unknownMV := store.ModuleVersion{
 		Module:  "example.com/nonexistent",
 		Version: "v0.0.1",
 	}
 	_, err = clientStore.GetZipRoot(ctx, unknownMV)
-	if err == nil {
-		t.Fatal("GetZipRoot on unknown module: expected error")
+	if !errors.Is(err, store.ErrCacheMiss) {
+		t.Fatalf("GetZipRoot on unknown module = %v; want store.ErrCacheMiss", err)
 	}
 
 	// Test write methods return errReadOnly.
@@ -431,5 +439,160 @@ func TestRemoteStoreServerFileCache(t *testing.T) {
 	}
 	if got := cs.getFiles.Load(); got != 1 {
 		t.Errorf("server store GetFile calls = %d; want 1", got)
+	}
+}
+
+// TestRemoteStoreServerRestartMidStream tests reading through a remotestore
+// client while the backing remotestore.Handler server is killed mid-stream
+// and restarted on a different port behind the same hostname.
+func TestRemoteStoreServerRestartMidStream(t *testing.T) {
+	newServerFS := func() *FS {
+		gs := &gitstore.Storage{GitRepo: testGitDir(t)}
+		addStopGitStoreCleanup(t, gs)
+		return &FS{
+			Store: gs,
+			Client: &http.Client{
+				Transport: testDataTransport{},
+			},
+			Logf: t.Logf,
+		}
+	}
+
+	serverFS1 := newServerFS()
+	serverFS2 := newServerFS()
+	handler1 := remotestore.Handler(serverFS1)
+	handler2 := remotestore.Handler(serverFS2)
+
+	var srv1, srv2 *httptest.Server
+	var targetAddr atomic.Value
+	var restarted atomic.Bool
+	restartDone := make(chan struct{})
+
+	srv1 = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/v1/file/") &&
+			r.URL.Query().Get("path") == "mem.go" &&
+			restarted.CompareAndSwap(false, true) {
+			// Record the real handler's response, send only the first half
+			// with the full Content-Length, and then abruptly close the
+			// connection and restart on a new port.
+			rec := httptest.NewRecorder()
+			handler1.ServeHTTP(rec, r)
+			body := rec.Body.Bytes()
+			w.Header().Set("Content-Type", rec.Header().Get("Content-Type"))
+			w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+			w.WriteHeader(rec.Code)
+			w.Write(body[:len(body)/2])
+			w.(http.Flusher).Flush()
+			if hj, ok := w.(http.Hijacker); ok {
+				if conn, _, err := hj.Hijack(); err == nil {
+					conn.Close()
+				}
+			}
+			go func() {
+				defer close(restartDone)
+				srv1.CloseClientConnections()
+				srv1.Close()
+				srv2 = httptest.NewServer(handler2)
+				t.Cleanup(srv2.Close)
+				targetAddr.Store(srv2.Listener.Addr().String())
+			}()
+			return
+		}
+		handler1.ServeHTTP(w, r)
+	}))
+	t.Cleanup(func() {
+		if restarted.Load() {
+			<-restartDone
+		}
+		srv1.Close()
+	})
+	port1 := srv1.Listener.Addr().String()
+	targetAddr.Store(port1)
+
+	dialer := &net.Dialer{}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return dialer.DialContext(ctx, network, targetAddr.Load().(string))
+	}
+
+	clientStore := &remotestore.Store{
+		BaseURL:          "http://gomodfs.ci.internal",
+		Client:           &http.Client{Transport: tr},
+		PrefetchInFlight: -1,
+	}
+	t.Cleanup(func() { clientStore.Close() })
+
+	ctx := t.Context()
+	mv := store.ModuleVersion{
+		Module:  "go4.org/mem",
+		Version: "v0.0.0-20240501181205-ae6ca9944745",
+	}
+
+	mh, err := clientStore.GetZipRoot(ctx, mv)
+	if err != nil {
+		t.Fatalf("GetZipRoot: %v", err)
+	}
+	// Read one file before the restart so an idle keep-alive connection exists.
+	if _, err := clientStore.GetFile(ctx, mh, "LICENSE"); err != nil {
+		t.Fatalf("GetFile(LICENSE): %v", err)
+	}
+
+	// Reading mem.go triggers the mid-stream kill and restart on a new port.
+	gotMem, err := clientStore.GetFile(ctx, mh, "mem.go")
+	if err != nil {
+		t.Fatalf("GetFile(mem.go) across server restart: %v", err)
+	}
+	<-restartDone
+	if gotAddr := targetAddr.Load().(string); gotAddr == port1 {
+		t.Fatalf("restarted server kept the same address %s; want a different port", port1)
+	}
+
+	// Compare against the ground-truth file contents from serverFS2.
+	mh2, err := serverFS2.GetZipRootOrDownload(ctx, mv)
+	if err != nil {
+		t.Fatalf("serverFS2.GetZipRootOrDownload: %v", err)
+	}
+	wantMem, err := serverFS2.GetFileContents(ctx, mv, mh2, "mem.go")
+	if err != nil {
+		t.Fatalf("serverFS2.GetFileContents: %v", err)
+	}
+	if !bytes.Equal(gotMem, wantMem) {
+		t.Fatalf("GetFile(mem.go) returned %d bytes that differ from ground truth (%d bytes)", len(gotMem), len(wantMem))
+	}
+
+	// Subsequent file and metadata reads should also succeed against server 2.
+	if _, err := clientStore.GetFile(ctx, mh, "fold.go"); err != nil {
+		t.Fatalf("GetFile(fold.go): %v", err)
+	}
+	if _, err := clientStore.GetModFile(ctx, mv); err != nil {
+		t.Fatalf("GetModFile: %v", err)
+	}
+
+	if got := clientStore.MetricRetries.Value(); got < 1 {
+		t.Errorf("MetricRetries = %d; want at least 1", got)
+	}
+	if got := clientStore.MetricFailures.Value(); got != 0 {
+		t.Errorf("MetricFailures = %d; want 0", got)
+	}
+
+	// Verify FS.RegisterMetrics exposes the remotestore metrics in Prometheus.
+	reg := prometheus.NewRegistry()
+	clientFS := &FS{Store: clientStore, ReadOnly: true}
+	clientFS.RegisterMetrics(reg)
+	mfs, err := reg.Gather()
+	if err != nil {
+		t.Fatalf("reg.Gather: %v", err)
+	}
+	found := map[string]float64{}
+	for _, mf := range mfs {
+		if len(mf.GetMetric()) > 0 && mf.GetMetric()[0].GetCounter() != nil {
+			found[mf.GetName()] = mf.GetMetric()[0].GetCounter().GetValue()
+		}
+	}
+	if v, ok := found["gomodfs_remotestore_retries"]; !ok || v < 1 {
+		t.Errorf("gomodfs_remotestore_retries = %v (present=%v); want >= 1", v, ok)
+	}
+	if v, ok := found["gomodfs_remotestore_failures"]; !ok || v != 0 {
+		t.Errorf("gomodfs_remotestore_failures = %v (present=%v); want 0", v, ok)
 	}
 }

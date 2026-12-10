@@ -262,9 +262,11 @@ func pickPrefetch(sorted []string, files ModVersionMap, queued map[string]bool, 
 	return picked
 }
 
-// prefetchOne fetches the file k for its prefetch entry e.
+// prefetchOne fetches the file k for its prefetch entry e. It does not retry
+// on errors so that speculative prefetches do not amplify load during a store
+// outage; if GetFile later needs the file, it will fetch and retry it directly.
 func (s *Store) prefetchOne(ctx context.Context, k fileKey, e *prefetchEntry) {
-	e.data, e.err = s.fetchFile(ctx, k.rmh, k.path)
+	e.data, e.err = s.fetchFile(ctx, k.rmh, k.path, false)
 	s.prefetchFetches.Add(1)
 
 	s.mu.Lock()

@@ -106,6 +106,9 @@ func (fs *FS) getTailscaleGoRoot(ctx context.Context, goos, goarch, commitHash s
 	fs.netLogf("starting download of %q ...", urlStr)
 	tgz, err := fs.netSlurp(ctx, urlStr)
 	if err != nil {
+		if isNotFoundStatus(err) {
+			return mv, "", fmt.Errorf("%w: failed to download %q: %w", store.ErrCacheMiss, urlStr, err)
+		}
 		return mv, "", fmt.Errorf("failed to download %q: %w", urlStr, err)
 	}
 	zr, err := gzip.NewReader(bytes.NewReader(tgz))

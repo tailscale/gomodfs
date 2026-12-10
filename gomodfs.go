@@ -289,6 +289,9 @@ func (fs *FS) downloadMetaFile(ctx context.Context, mv store.ModuleVersion, ext 
 			}
 			return data, nil
 		}
+		if allNotFoundStatus(errs) {
+			return nil, fmt.Errorf("%w: %w", store.ErrCacheMiss, errors.Join(errs...))
+		}
 		return nil, errors.Join(errs...)
 	})
 	if err != nil {
@@ -332,6 +335,9 @@ func (fs *FS) downloadZip(ctx context.Context, mv store.ModuleVersion) (store.Mo
 		break
 	}
 	if download == nil {
+		if allNotFoundStatus(errs) {
+			return nil, fmt.Errorf("%w: %w", store.ErrCacheMiss, errors.Join(errs...))
+		}
 		return nil, errors.Join(errs...)
 	}
 
@@ -464,6 +470,41 @@ func (pf putFile) Size() int64                  { return int64(pf.zf.Uncompresse
 func (pf putFile) Open() (io.ReadCloser, error) { return pf.zf.Open() }
 func (pf putFile) Mode() os.FileMode            { return pf.zf.Mode() }
 
+// httpStatusError is returned by netSlurp for non-200 HTTP responses.
+type httpStatusError struct {
+	url        string
+	statusCode int
+	status     string
+}
+
+func (e *httpStatusError) Error() string {
+	return fmt.Sprintf("failed to download %q: %s", e.url, e.status)
+}
+
+// isNotFoundStatus reports whether err wraps an HTTP 404 or 410 status error
+// from an upstream server.
+func isNotFoundStatus(err error) bool {
+	var se *httpStatusError
+	if !errors.As(err, &se) {
+		return false
+	}
+	return se.statusCode == http.StatusNotFound || se.statusCode == http.StatusGone
+}
+
+// allNotFoundStatus reports whether errs is non-empty and every error in it
+// wraps an HTTP 404 or 410 status error.
+func allNotFoundStatus(errs []error) bool {
+	if len(errs) == 0 {
+		return false
+	}
+	for _, err := range errs {
+		if !isNotFoundStatus(err) {
+			return false
+		}
+	}
+	return true
+}
+
 func (fs *FS) netSlurp(ctx0 context.Context, urlStr string) (ret []byte, err error) {
 	ctx, cancel := context.WithTimeout(ctx0, 30*time.Second)
 	defer cancel()
@@ -489,7 +530,11 @@ func (fs *FS) netSlurp(ctx0 context.Context, urlStr string) (ret []byte, err err
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("failed to download %q: %s", urlStr, res.Status)
+		return nil, &httpStatusError{
+			url:        urlStr,
+			statusCode: res.StatusCode,
+			status:     res.Status,
+		}
 	}
 	return io.ReadAll(res.Body)
 }
@@ -644,6 +689,9 @@ func (fs *FS) getMetaFile(ctx context.Context, mv store.ModuleVersion, ext strin
 	}
 	v, err = downloadAndFill(ctx, mv)
 	if err != nil {
+		if errors.Is(err, store.ErrCacheMiss) {
+			return nil, err
+		}
 		log.Printf("failed to download %s for %v: %v", ext, mv, err)
 		return nil, syscall.EIO
 	}

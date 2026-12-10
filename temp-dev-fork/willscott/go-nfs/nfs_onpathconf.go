@@ -17,7 +17,7 @@ func onPathConf(ctx context.Context, w *response, userHandle Handler) error {
 	}
 	fs, path, err := userHandle.FromHandle(roothandle)
 	if err != nil {
-		return &NFSStatusError{NFSStatusStale, err}
+		return statusError(err, NFSStatusStale)
 	}
 
 	writer := bytes.NewBuffer([]byte{})

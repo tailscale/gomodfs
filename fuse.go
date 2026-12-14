@@ -746,6 +746,8 @@ var _ = (fs.NodeLookuper)((*tsgoRoot)(nil))
 var tsgoRootLookupRx = regexp.MustCompile(`^([a-f0-9]{40})(\.extracted)?$`)
 
 func (n *tsgoRoot) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
+	ctx = maybeIgnoreIgnoreContext(ctx)
+
 	m := tsgoRootLookupRx.FindStringSubmatch(name)
 	if m == nil {
 		return nil, syscall.ENOENT
@@ -762,8 +764,10 @@ func (n *tsgoRoot) Lookup(ctx context.Context, name string, out *fuse.EntryOut) 
 	setLongTTL(out)
 
 	if wantExtractedFile {
+		contents := tsgoExtractedFileContents(hash)
+		out.Size = uint64(len(contents))
 		in := n.NewInode(ctx, &memFile{
-			contents: tsgoExtractedFileContents(hash),
+			contents: contents,
 			mode:     0644,
 		}, fs.StableAttr{
 			Mode: fuse.S_IFREG | 0644,

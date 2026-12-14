@@ -8,10 +8,13 @@
 package gomodfs
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
@@ -453,5 +456,63 @@ func TestFUSEFailedLookupNotCached(t *testing.T) {
 		if _, err := os.Stat(p); err != nil {
 			t.Errorf("Stat(%q) after network back: %v", name, err)
 		}
+	}
+}
+
+// tsgoTransport serves a Tailscale Go release tarball that contains only
+// go/VERSION, for any URL.
+type tsgoTransport struct{}
+
+func (tsgoTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(zw)
+	const version = "go1.99.0\n"
+	if err := tw.WriteHeader(&tar.Header{Name: "go/VERSION", Mode: 0644, Size: int64(len(version))}); err != nil {
+		return nil, err
+	}
+	if _, err := tw.Write([]byte(version)); err != nil {
+		return nil, err
+	}
+	if err := tw.Close(); err != nil {
+		return nil, err
+	}
+	if err := zw.Close(); err != nil {
+		return nil, err
+	}
+	return &http.Response{
+		Body:          io.NopCloser(&buf),
+		ContentLength: int64(buf.Len()),
+		StatusCode:    http.StatusOK,
+	}, nil
+}
+
+// TestFUSETSGoExtracted tests the stamp file that gocross reads to decide if
+// it must download the toolchain again.
+func TestFUSETSGoExtracted(t *testing.T) {
+	st := &gitstore.Storage{GitRepo: testGitDir(t)}
+	addStopGitStoreCleanup(t, st)
+	mnt := mountTestFUSE(t, &FS{
+		Store:  st,
+		Client: &http.Client{Transport: tsgoTransport{}},
+		Logf:   t.Logf,
+	})
+
+	const hash = "41ed4739f59c4bea76eb6075d81ca1fa469d9cb2"
+	want := hash + "\n"
+	path := filepath.Join(mnt, "tsgo-linux-amd64", hash+".extracted")
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Size() != int64(len(want)) {
+		t.Errorf("Stat size = %d; want %d", fi.Size(), len(want))
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != want {
+		t.Errorf("contents = %q; want %q", got, want)
 	}
 }

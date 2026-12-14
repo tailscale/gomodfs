@@ -762,8 +762,10 @@ func (n *tsgoRoot) Lookup(ctx context.Context, name string, out *fuse.EntryOut) 
 	setLongTTL(out)
 
 	if wantExtractedFile {
+		contents := tsgoExtractedFileContents(hash)
+		out.Size = uint64(len(contents))
 		in := n.NewInode(ctx, &memFile{
-			contents: tsgoExtractedFileContents(hash),
+			contents: contents,
 			mode:     0644,
 		}, fs.StableAttr{
 			Mode: fuse.S_IFREG | 0644,

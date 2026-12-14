@@ -455,3 +455,44 @@ func TestFUSEFailedLookupNotCached(t *testing.T) {
 		}
 	}
 }
+
+// TestFUSETSGo tests reading the synthetic Tailscale Go toolchain
+// directory and its .extracted stamp file over FUSE.
+func TestFUSETSGo(t *testing.T) {
+	mnt := mountTestFUSE(t, newOfflineTestFS(t))
+
+	const hash = "1cd3bf1a6eaf559aa8c00e749289559c884cef09"
+	const wantExtracted = hash + "\n"
+	extractedPath := filepath.Join(mnt, "tsgo-linux-amd64", hash+".extracted")
+
+	fi, err := os.Stat(extractedPath)
+	if err != nil {
+		t.Fatalf("Stat(%q): %v", extractedPath, err)
+	}
+	if fi.Size() != int64(len(wantExtracted)) {
+		t.Errorf("Stat(%q).Size() = %d; want %d", extractedPath, fi.Size(), len(wantExtracted))
+	}
+	got, err := os.ReadFile(extractedPath)
+	if err != nil {
+		t.Fatalf("ReadFile(%q): %v", extractedPath, err)
+	}
+	if string(got) != wantExtracted {
+		t.Errorf("ReadFile(%q) = %q; want %q", extractedPath, got, wantExtracted)
+	}
+
+	readmePath := filepath.Join(mnt, "tsgo-linux-amd64", hash, "README")
+	fi, err = os.Stat(readmePath)
+	if err != nil {
+		t.Fatalf("Stat(%q): %v", readmePath, err)
+	}
+	if fi.Size() != 3 {
+		t.Errorf("Stat(%q).Size() = %d; want 3", readmePath, fi.Size())
+	}
+	got, err = os.ReadFile(readmePath)
+	if err != nil {
+		t.Fatalf("ReadFile(%q): %v", readmePath, err)
+	}
+	if len(got) != 3 {
+		t.Errorf("ReadFile(%q) len = %d; want 3", readmePath, len(got))
+	}
+}

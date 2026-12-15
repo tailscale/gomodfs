@@ -1,10 +1,8 @@
 // Copyright (c) Tailscale Inc & AUTHORS
 // SPDX-License-Identifier: BSD-3-Clause
 
-// The startgomodfs binary is used in CI tests to start a gomodfs server on
-// Windows, because Powershell-in-YAML-in-Github-Actions with shell quoting
-// is hard. But then for consistency it also does Linux & macOS, even though
-// those are trivial from YAML.
+// The nfsmount binary is used in CI tests to mount a gomodfs NFS server on
+// Linux and macOS.
 package main
 
 import (
@@ -78,17 +76,6 @@ func main() {
 	}
 
 	switch runtime.GOOS {
-	case "windows":
-		mntDir = "Z:"
-		cmd = exec.Command("mount.exe",
-			"-o", "anon",
-			"-o", "mtype=hard",
-			"-o", "casesensitive=yes",
-			// TODO: add "-o", "nolock" once we send a fix to cmd/go
-			// to upstream Go to not require RLock to pass on file-readonly
-			// filesystems.
-			`\\127.0.0.1\modfs`,
-			mntDir)
 	case "linux":
 		useTempMnt()
 		cmd = exec.Command("sudo", "/usr/bin/mount",
@@ -156,18 +143,11 @@ func main() {
 	log.Printf("gomodfs mounted successfully at %s; contents: %q", mntDir, names)
 
 	if e := os.Getenv("GITHUB_ENV"); e != "" {
-		mcDir := mntDir
-
-		// On Windows, ensure the path has a trailing slash
-		// and isn't just a drive letter like "Z:".
-		if runtime.GOOS == "windows" && strings.HasSuffix(mcDir, ":") {
-			mcDir += "\\"
-		}
-		err := appendFile(e, fmt.Appendf(nil, "GOMODCACHE=%s\n", mcDir), 0644)
+		err := appendFile(e, fmt.Appendf(nil, "GOMODCACHE=%s\n", mntDir), 0644)
 		if err != nil {
-			log.Fatalf("writing GOMODFS to GITHUB_ENV file %q: %v", e, err)
+			log.Fatalf("writing GOMODCACHE to GITHUB_ENV file %q: %v", e, err)
 		}
-		log.Printf("set env GOMODCACHE=%s", mcDir)
+		log.Printf("set env GOMODCACHE=%s", mntDir)
 	}
 }
 

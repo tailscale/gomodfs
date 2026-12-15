@@ -55,9 +55,6 @@ func main() {
 		cmd = exec.Command(binPath, "-http-debug=127.0.0.1:8080", "-mount="+*fuseMount, "-verbose")
 	} else {
 		cmd = exec.Command(binPath, "-http-debug=127.0.0.1:8080", "-mount=", "-nfs=:2049", "-verbose")
-		if runtime.GOOS == "windows" {
-			cmd.Args = append(cmd.Args, "-portmapper")
-		}
 	}
 
 	cmd.Stdout = f

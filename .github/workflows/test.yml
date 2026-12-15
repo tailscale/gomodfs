@@ -36,7 +36,7 @@ jobs:
     strategy:
       fail-fast: false # don't abort the entire matrix if one element fails
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
@@ -58,37 +58,15 @@ jobs:
         run: |
           sudo apt-get install -y nfs-common
 
-      - name: "[windows] install NFS"
-        if: runner.os == 'Windows'
-        shell: powershell
-        run: |
-          Install-WindowsFeature -Name NFS-Client
-
-      - name: "[windows] start NFS"
-        if: runner.os == 'Windows'
-        shell: powershell
-        run: |
-          Start-Service -Name NfsClnt -ErrorAction SilentlyContinue
-          Start-Service -Name NfsRdr -ErrorAction SilentlyContinue
-          Get-NfsClientConfiguration | Format-List
-
       - name: "mount gomodfs NFS"
         run: |
           go run ./testing/nfsmount
 
-      - name: "[unix] list GOMODCACHE directory"
-        if: runner.os == 'Linux' || runner.os == 'macOS'
+      - name: "list GOMODCACHE directory"
         run: |
           ls -l $GOMODCACHE
 
-      - name: "[windows] list GOMODCACHE directory"
-        if: runner.os == 'Windows'
-        shell: powershell
-        run: |
-          dir $env:GOMODCACHE
-
       - name: "show gomodfs status (1)"
-        shell: bash
         run: |
           cat $GOMODCACHE/.gomodfs-status
 
@@ -103,22 +81,12 @@ jobs:
         run: |
           go env
 
-      # NFS can't handle UTF-8 filenames on Windows, so skip this step there.
-      - name: "[unix] run go mod verify"
-        if: runner.os != 'Windows'
+      - name: "run go mod verify"
         working-directory: testdata/exoticmod
         run: |
           go mod verify
 
-      # NFS can't handle UTF-8 filenames on Windows, so skip this step there.
-      - name: "[windows] run go mod verify"
-        if: runner.os == 'Windows'
-        working-directory: testdata/go4mod
-        run: |
-          go mod verify
-
       - name: "show gomodfs status (2)"
-        shell: bash
         run: |
           cat $GOMODCACHE/.gomodfs-status
 

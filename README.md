@@ -24,7 +24,7 @@ a writable disk, but then you can't run untrusted code.
 
 # Frontends
 
-`gomodfs` is accessible either via FUSE, WebDAV, or NFS.
+`gomodfs` is accessible via FUSE, WebDAV, NFS, or WinFsp.
 
 FUSE is best for Linux. It's works on macOS too, but it's tedious,
 especially on EC2 VMs where you need to configure SIP & MDM to get it
@@ -43,8 +43,8 @@ and https://github.com/docker/for-mac/issues/7059.
 As such, we ended up using NFS. `gomodfs` runs an NFS server on the host
 and we mount it in the guest VMs.
 
-Windows includes NFSv3 client support, but it's not very performant.
-To address that, we also added [WinFsp](https://winfsp.dev/) support.
+On Windows, use [WinFsp](https://winfsp.dev/) mode. Windows NFSv3 client
+support was previously attempted and removed because it is slow and unreliable.
 
 # Backends
 

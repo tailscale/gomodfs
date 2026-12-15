@@ -514,9 +514,9 @@ func TestNFSReadDir(t *testing.T) {
 	)
 
 	// Nothing's been fetched yet, so nothing's listed.
-	wantReadDir(t, h1, "", []string{statusFile, "cache", openSetFile.Name()})
-	wantReadDir(t, h1, "cache", []string{"download", openSetFile.Name()})
-	wantReadDir(t, h1, "github.com", []string{openSetFile.Name()})
+	wantReadDir(t, h1, "", []string{statusFile, "cache"})
+	wantReadDir(t, h1, "cache", []string{"download"})
+	wantReadDir(t, h1, "github.com", nil)
 
 	// Fault stuff in.
 	wantRegSize(t, h1, go4mem+"/LICENSE", 11358)
@@ -525,20 +525,20 @@ func TestNFSReadDir(t *testing.T) {
 	wantRegSize(t, h1, "tsgo-linux-amd64/1cd3bf1a6eaf559aa8c00e749289559c884cef09/bin/gofmt", 49)
 
 	// The Tailscale Go toolchain is intentionally not listed at the root.
-	wantReadDir(t, h1, "", []string{statusFile, "cache", openSetFile.Name(), "github.com", "go4.org", go4root})
-	wantReadDir(t, h1, "go4.org", []string{openSetFile.Name(), "mem@v0.0.0-20240501181205-ae6ca9944745"})
-	wantReadDir(t, h1, "github.com", []string{openSetFile.Name(), "!azure"})
-	wantReadDir(t, h1, "github.com/!azure", []string{openSetFile.Name(), "azure-sdk-for-go"})
-	wantReadDir(t, h1, "github.com/!azure/azure-sdk-for-go", []string{openSetFile.Name(), "sdk"})
-	wantReadDir(t, h1, "github.com/!azure/azure-sdk-for-go/sdk", []string{openSetFile.Name(), "azcore@v1.11.0"})
-	wantReadDir(t, h1, "github.com/nothing-here", []string{openSetFile.Name()})
-	wantReadDir(t, h1, "tsgo-linux-amd64", []string{openSetFile.Name()})
+	wantReadDir(t, h1, "", []string{statusFile, "cache", "github.com", "go4.org", go4root})
+	wantReadDir(t, h1, "go4.org", []string{"mem@v0.0.0-20240501181205-ae6ca9944745"})
+	wantReadDir(t, h1, "github.com", []string{"!azure"})
+	wantReadDir(t, h1, "github.com/!azure", []string{"azure-sdk-for-go"})
+	wantReadDir(t, h1, "github.com/!azure/azure-sdk-for-go", []string{"sdk"})
+	wantReadDir(t, h1, "github.com/!azure/azure-sdk-for-go/sdk", []string{"azcore@v1.11.0"})
+	wantReadDir(t, h1, "github.com/nothing-here", nil)
+	wantReadDir(t, h1, "tsgo-linux-amd64", nil)
 
 	// A new FS on the same store (simulating a restart) should list what's
 	// in the store, not just what it's fetched itself.
 	h2 := testNFSHandler(t, gitCacheDir)
-	wantReadDir(t, h2, "", []string{statusFile, "cache", openSetFile.Name(), "github.com", "go4.org", go4root})
-	wantReadDir(t, h2, "github.com/!azure/azure-sdk-for-go/sdk", []string{openSetFile.Name(), "azcore@v1.11.0"})
+	wantReadDir(t, h2, "", []string{statusFile, "cache", "github.com", "go4.org", go4root})
+	wantReadDir(t, h2, "github.com/!azure/azure-sdk-for-go/sdk", []string{"azcore@v1.11.0"})
 }
 
 // TestNFSStoreFailureNotNoEnt tests that when the remote store fails after

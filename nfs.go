@@ -156,12 +156,10 @@ func (b billyFS) ReadDir(path string) ([]os.FileInfo, error) {
 		return b.appendKnownSubdirs([]os.FileInfo{
 			m.fi,
 			dirFileInfo{baseName: "cache"},
-			openSetFile,
 		}, path), nil
 	case "cache":
 		return []os.FileInfo{
 			dirFileInfo{baseName: "download"},
-			openSetFile,
 		}, nil
 	}
 
@@ -170,9 +168,7 @@ func (b billyFS) ReadDir(path string) ([]os.FileInfo, error) {
 		return nil, os.ErrNotExist
 	}
 	if !mp.InZip {
-		return b.appendKnownSubdirs([]os.FileInfo{
-			openSetFile,
-		}, path), nil
+		return b.appendKnownSubdirs(nil, path), nil
 	}
 
 	ctx := context.TODO()

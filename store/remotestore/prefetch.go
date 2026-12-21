@@ -6,8 +6,11 @@ package remotestore
 import (
 	"cmp"
 	"context"
+	"os"
 	"path"
+	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -19,6 +22,12 @@ import (
 // that no prefetch fetched, the Store also fetches other files of the same
 // prefetch class of the module version in the background, many at a time,
 // and holds them until GetFile asks for them.
+//
+// The Store holds prefetched files in its temporary directory (see
+// Store.TempDir), not in memory, so it doesn't have to drop any before
+// they're asked for. On CI VMs, that's on a large tmpfs, which can be
+// swapped out. A GetFile that takes a prefetched file deletes it, as the
+// client caches what it reads.
 //
 // Each such GetFile queues up to defaultPrefetchBudgetFiles files of up to
 // defaultPrefetchBudgetBytes in all, nearest first: the rest of the file's
@@ -54,10 +63,6 @@ const (
 	// many files, and bytes of them, one GetFile's prefetch queues.
 	defaultPrefetchBudgetFiles = 2048
 	defaultPrefetchBudgetBytes = 32 << 20
-
-	// maxPrefetchedBytes bounds the size of the prefetched files that no
-	// GetFile has asked for yet. Past it, the oldest are dropped.
-	maxPrefetchedBytes = 256 << 20
 )
 
 // classOf returns the prefetch class of the file at filePath, of size size.
@@ -84,9 +89,10 @@ type fileKey struct {
 // fetched, which no GetFile has taken yet.
 type prefetchEntry struct {
 	started bool          // whether a prefetch worker is fetching it
-	done    chan struct{} // closed when data and err are set
-	data    []byte
-	err     error
+	done    chan struct{} // closed when file, size and err are set
+	file    string        // path of the file holding the contents, if err is nil
+	size    int64         // size of the contents
+	err     error         // error fetching or storing the contents
 }
 
 // prefetchInFlight returns how many files the Store prefetches at once.
@@ -99,6 +105,9 @@ func (s *Store) prefetchInFlight() int {
 // reports false, so the caller fetches it itself instead of waiting behind
 // the rest of the queue. If its prefetch is in flight, it waits for it.
 // Either way, the entry is gone afterward: the client caches what it reads.
+// If its contents were stored, the caller that removes the entry from
+// s.prefetched reads and deletes them; any other caller waiting for the same
+// entry reports false, so it fetches the file itself.
 func (s *Store) takePrefetched(ctx context.Context, k fileKey) ([]byte, bool) {
 	s.mu.Lock()
 	e, ok := s.prefetched[k]
@@ -120,16 +129,24 @@ func (s *Store) takePrefetched(ctx context.Context, k fileKey) ([]byte, bool) {
 	}
 
 	s.mu.Lock()
-	if s.prefetched[k] == e {
+	mine := s.prefetched[k] == e
+	if mine {
 		delete(s.prefetched, k)
-		s.prefetchedBytes -= int64(len(e.data))
+		if e.err == nil {
+			s.prefetchedBytes -= e.size
+		}
 	}
 	s.mu.Unlock()
-	if e.err != nil {
+	if !mine || e.err != nil {
+		return nil, false
+	}
+	data, err := os.ReadFile(e.file)
+	os.Remove(e.file)
+	if err != nil {
 		return nil, false
 	}
 	s.prefetchHits.Add(1)
-	return e.data, true
+	return data, true
 }
 
 // maybePrefetch starts prefetching files of class in rmh after a GetFile of
@@ -262,54 +279,51 @@ func pickPrefetch(sorted []string, files ModVersionMap, queued map[string]bool, 
 	return picked
 }
 
-// prefetchOne fetches the file k for its prefetch entry e. It does not retry
-// on errors so that speculative prefetches do not amplify load during a store
-// outage; if GetFile later needs the file, it will fetch and retry it directly.
+// prefetchOne fetches the file k for its prefetch entry e, and stores it in
+// a file in the Store's temporary directory. It does not retry on errors so
+// that speculative prefetches do not amplify load during a store outage; if
+// GetFile later needs the file, it will fetch and retry it directly.
 func (s *Store) prefetchOne(ctx context.Context, k fileKey, e *prefetchEntry) {
-	e.data, e.err = s.fetchFile(ctx, k.rmh, k.path, false)
+	data, err := s.fetchFile(ctx, k.rmh, k.path, false)
 	s.prefetchFetches.Add(1)
+	var file string
+	if err == nil {
+		file, err = s.writePrefetched(data)
+		if err != nil {
+			s.prefetchDrops.Add(1)
+		}
+	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	e.file, e.size, e.err = file, int64(len(data)), err
 	close(e.done)
 	if s.prefetched[k] != e {
-		return // taken by a GetFile while in flight
+		// Nothing can take it now. (GetFile only removes started
+		// entries after they're done, so this shouldn't happen.)
+		if e.err == nil {
+			os.Remove(e.file)
+		}
+		return
 	}
 	if e.err != nil {
 		delete(s.prefetched, k)
 		return
 	}
-	s.prefetchedBytes += int64(len(e.data))
-	s.prefetchOrder = append(s.prefetchOrder, k)
-	s.evictPrefetchedLocked()
+	s.prefetchedBytes += e.size
 }
 
-// evictPrefetchedLocked drops the oldest prefetched files that no GetFile
-// has taken until they fit in maxPrefetchedBytes. s.mu must be held.
-func (s *Store) evictPrefetchedLocked() {
-	limit := cmp.Or(s.maxPrefetchedBytes, maxPrefetchedBytes)
-	for s.prefetchedBytes > limit && len(s.prefetchOrder) > 0 {
-		k := s.prefetchOrder[0]
-		s.prefetchOrder = s.prefetchOrder[1:]
-		e, ok := s.prefetched[k]
-		if !ok || !e.started {
-			continue
-		}
-		select {
-		case <-e.done:
-		default:
-			continue // still in flight; not counted in prefetchedBytes
-		}
-		delete(s.prefetched, k)
-		s.prefetchedBytes -= int64(len(e.data))
-		s.prefetchEvictions.Add(1)
+// writePrefetched writes the contents of a prefetched file to a new file in
+// the Store's temporary directory and returns its path.
+func (s *Store) writePrefetched(data []byte) (string, error) {
+	dir, err := s.tempDir()
+	if err != nil {
+		return "", err
 	}
-	// Taken entries leave their keys in prefetchOrder; drop them when
-	// they're most of it, so it doesn't grow without bound.
-	if len(s.prefetchOrder) > 1024 && len(s.prefetchOrder) > 2*len(s.prefetched) {
-		s.prefetchOrder = slices.DeleteFunc(s.prefetchOrder, func(k fileKey) bool {
-			_, ok := s.prefetched[k]
-			return !ok
-		})
+	name := filepath.Join(dir, "prefetch-"+strconv.FormatInt(s.prefetchSeq.Add(1), 10))
+	if err := os.WriteFile(name, data, 0600); err != nil {
+		os.Remove(name)
+		return "", err
 	}
+	return name, nil
 }

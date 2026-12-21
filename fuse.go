@@ -68,13 +68,24 @@ func (f *FS) MountFUSE(mntPoint string, opt *MountOpts) (MountRunner, error) {
 		},
 	}
 
-	server, err := fs.Mount(mntPoint, root, fsOpts)
+	var rawFS fuse.RawFileSystem = fs.NewNodeFS(root, fsOpts)
+	if testHookWrapRawFS != nil {
+		rawFS = testHookWrapRawFS(rawFS)
+	}
+	server, err := fuse.NewServer(rawFS, mntPoint, &fsOpts.MountOptions)
 	if err != nil {
 		return nil, err
 	}
-
+	go server.Serve()
+	if err := server.WaitMount(); err != nil {
+		return nil, err
+	}
 	return server, nil
 }
+
+// testHookWrapRawFS, if non-nil, wraps the FUSE filesystem that MountFUSE
+// serves, so tests can observe the requests that reach gomodfs.
+var testHookWrapRawFS func(fuse.RawFileSystem) fuse.RawFileSystem
 
 type moduleNameNode struct {
 	fs.Inode
@@ -120,12 +131,25 @@ func (n *moduleNameNode) Readdir(ctx context.Context) (fs.DirStream, syscall.Err
 	return &dirStream{ents: ents}, 0
 }
 
+// cacheNegative, deferred by a Lookup that may have set out's timeouts
+// with setLongTTL, clears them if the Lookup returns ENOENT, so that go-fuse
+// replies with a negative entry that the kernel caches for the
+// NegativeTimeout of fs.Options. Otherwise the kernel gets a bare ENOENT,
+// which it doesn't cache.
+func cacheNegative(out *fuse.EntryOut, errno *syscall.Errno) {
+	if *errno == syscall.ENOENT {
+		out.SetEntryTimeout(0)
+		out.SetAttrTimeout(0)
+	}
+}
+
 func setLongTTL(out *fuse.EntryOut) {
 	out.AttrValid = 86400
 	out.EntryValid = 86400
 }
 
-func (n *moduleNameNode) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
+func (n *moduleNameNode) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (_ *fs.Inode, errno syscall.Errno) {
+	defer cacheNegative(out, &errno)
 	ctx = maybeIgnoreIgnoreContext(ctx)
 
 	if strings.HasPrefix(name, ".") && !(len(n.paths) == 0 && name == statusFile) {
@@ -275,11 +299,22 @@ func (n *pathUnderZipRoot) Lookup(ctx context.Context, name string, out *fuse.En
 		}
 		return nil, syscall.EIO
 	}
-	setLongTTL(out)
-
 	ent, ok := n.ent[name]
 	if !ok {
+		// Leave out's timeouts unset so go-fuse turns this ENOENT into
+		// a negative entry that the kernel caches for NegativeTimeout.
 		return nil, syscall.ENOENT
+	}
+	setLongTTL(out)
+	out.Size = uint64(ent.Size)
+	out.Mode = fuseMode(ent.Mode)
+
+	// Return the existing child, if any, so the kernel sees the same node
+	// ID it already has. A new inode (as from a READDIRPLUS, which looks
+	// up every entry) would make the kernel drop its cached inode, and
+	// with it the file's page cache.
+	if ch := n.GetChild(name); ch != nil {
+		return ch, 0
 	}
 
 	path := name
@@ -310,6 +345,41 @@ func fuseMode(m os.FileMode) uint32 {
 		return fuse.S_IFREG | 0755 // executable file
 	}
 	return fuse.S_IFREG | 0644
+}
+
+// OpendirHandle opens a directory, letting the kernel cache its listing.
+func (n *pathUnderZipRoot) OpendirHandle(ctx context.Context, flags uint32) (fs.FileHandle, uint32, syscall.Errno) {
+	ds, errno := n.Readdir(ctx)
+	if errno != 0 {
+		return nil, 0, errno
+	}
+	return &dirHandle{ents: ds.(*dirStream).ents}, fuse.FOPEN_CACHE_DIR | fuse.FOPEN_KEEP_CACHE, 0
+}
+
+// dirHandle is an open directory listing.
+type dirHandle struct {
+	mu   sync.Mutex
+	ents []fuse.DirEntry
+	i    int
+}
+
+func (h *dirHandle) Readdirent(context.Context) (*fuse.DirEntry, syscall.Errno) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.i >= len(h.ents) {
+		return nil, 0
+	}
+	e := h.ents[h.i]
+	h.i++
+	e.Off = uint64(h.i)
+	return &e, 0
+}
+
+func (h *dirHandle) Seekdir(_ context.Context, off uint64) syscall.Errno {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.i = int(off)
+	return 0
 }
 
 func (n *pathUnderZipRoot) Readdir(ctx context.Context) (fs.DirStream, syscall.Errno) {
@@ -523,7 +593,8 @@ var (
 	_ fs.NodeLookuper = (*cacheRootNode)(nil)
 )
 
-func (n *cacheRootNode) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
+func (n *cacheRootNode) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (_ *fs.Inode, errno syscall.Errno) {
+	defer cacheNegative(out, &errno)
 	ctx = maybeIgnoreIgnoreContext(ctx)
 
 	setLongTTL(out)
@@ -555,7 +626,8 @@ var (
 	_ fs.NodeLookuper = (*cacheDownloadNode)(nil)
 )
 
-func (n *cacheDownloadNode) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
+func (n *cacheDownloadNode) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (_ *fs.Inode, errno syscall.Errno) {
+	defer cacheNegative(out, &errno)
 	ctx = maybeIgnoreIgnoreContext(ctx)
 	setLongTTL(out)
 
@@ -745,7 +817,8 @@ var _ = (fs.NodeLookuper)((*tsgoRoot)(nil))
 
 var tsgoRootLookupRx = regexp.MustCompile(`^([a-f0-9]{40})(\.extracted)?$`)
 
-func (n *tsgoRoot) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
+func (n *tsgoRoot) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (_ *fs.Inode, errno syscall.Errno) {
+	defer cacheNegative(out, &errno)
 	ctx = maybeIgnoreIgnoreContext(ctx)
 
 	m := tsgoRootLookupRx.FindStringSubmatch(name)

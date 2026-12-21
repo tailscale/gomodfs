@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -494,5 +495,154 @@ func TestFUSETSGo(t *testing.T) {
 	}
 	if len(got) != 3 {
 		t.Errorf("ReadFile(%q) len = %d; want 3", readmePath, len(got))
+	}
+}
+
+// requestCountingFS is a fuse.RawFileSystem that counts some of the
+// requests that reach gomodfs.
+type requestCountingFS struct {
+	fuse.RawFileSystem
+
+	mu       sync.Mutex
+	lookups  map[string]int // by name
+	reads    int
+	readdirs int // READDIR and READDIRPLUS
+}
+
+func (c *requestCountingFS) Lookup(cancel <-chan struct{}, h *fuse.InHeader, name string, out *fuse.EntryOut) fuse.Status {
+	c.mu.Lock()
+	c.lookups[name]++
+	c.mu.Unlock()
+	return c.RawFileSystem.Lookup(cancel, h, name, out)
+}
+
+func (c *requestCountingFS) Read(cancel <-chan struct{}, in *fuse.ReadIn, buf []byte) (fuse.ReadResult, fuse.Status) {
+	c.mu.Lock()
+	c.reads++
+	c.mu.Unlock()
+	return c.RawFileSystem.Read(cancel, in, buf)
+}
+
+func (c *requestCountingFS) ReadDir(cancel <-chan struct{}, in *fuse.ReadIn, out *fuse.DirEntryList) fuse.Status {
+	c.mu.Lock()
+	c.readdirs++
+	c.mu.Unlock()
+	return c.RawFileSystem.ReadDir(cancel, in, out)
+}
+
+func (c *requestCountingFS) ReadDirPlus(cancel <-chan struct{}, in *fuse.ReadIn, out *fuse.DirEntryList) fuse.Status {
+	c.mu.Lock()
+	c.readdirs++
+	c.mu.Unlock()
+	return c.RawFileSystem.ReadDirPlus(cancel, in, out)
+}
+
+// counts returns the number of READ and READDIR(PLUS) requests so far.
+func (c *requestCountingFS) counts() (reads, readdirs int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.reads, c.readdirs
+}
+
+// lookupCount returns the number of LOOKUP requests for name so far.
+func (c *requestCountingFS) lookupCount(name string) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.lookups[name]
+}
+
+// mountCountingFUSE is like mountTestFUSE, but also returns a
+// requestCountingFS that counts the requests that reach mfs.
+func mountCountingFUSE(t *testing.T, mfs *FS) (string, *requestCountingFS) {
+	t.Helper()
+	c := &requestCountingFS{lookups: map[string]int{}}
+	testHookWrapRawFS = func(rfs fuse.RawFileSystem) fuse.RawFileSystem {
+		c.RawFileSystem = rfs
+		return c
+	}
+	defer func() { testHookWrapRawFS = nil }()
+	return mountTestFUSE(t, mfs), c
+}
+
+// TestFUSEReaddirKeepsKernelCache tests that listing a directory doesn't
+// make the kernel drop what it has cached for the directory's entries.
+// A READDIRPLUS looks up every entry, and if a lookup returned a new
+// inode for a name the kernel already knew, the kernel would replace its
+// inode, and with it the file's page cache, so the next read of the file
+// would go to gomodfs again.
+func TestFUSEReaddirKeepsKernelCache(t *testing.T) {
+	mnt, c := mountCountingFUSE(t, newOfflineTestFS(t))
+
+	dir := filepath.Join(mnt, "go4.org/mem@v0.0.0-20240501181205-ae6ca9944745")
+	file := filepath.Join(dir, "fold.go")
+	ino := func() uint64 {
+		t.Helper()
+		fi, err := os.Stat(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fi.Sys().(*syscall.Stat_t).Ino
+	}
+	readFile := func() {
+		t.Helper()
+		if _, err := os.ReadFile(file); err != nil {
+			t.Fatal(err)
+		}
+	}
+	readDir := func() {
+		t.Helper()
+		if _, err := os.ReadDir(dir); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ino1 := ino()
+	readFile()
+	readDir()
+	reads1, readdirs1 := c.counts()
+	if reads1 == 0 || readdirs1 == 0 {
+		t.Fatalf("reads, readdirs = %d, %d; want both nonzero", reads1, readdirs1)
+	}
+
+	readDir()
+	readFile()
+	if ino2 := ino(); ino2 != ino1 {
+		t.Errorf("inode number changed from %d to %d after listing its directory", ino1, ino2)
+	}
+	reads2, readdirs2 := c.counts()
+	if reads2 != reads1 {
+		t.Errorf("READ requests after rereading the file = %d; want %d (served from the page cache)", reads2, reads1)
+	}
+	if readdirs2 != readdirs1 {
+		t.Errorf("READDIR requests after relisting the directory = %d; want %d (served from the kernel's cache)", readdirs2, readdirs1)
+	}
+}
+
+// TestFUSENegativeLookupsCached tests that the kernel caches lookups
+// that return ENOENT, so that cmd/go's many probes for files that don't
+// exist (such as go.mod files in package directories and .partial files
+// in cache/download) don't each go to gomodfs.
+func TestFUSENegativeLookupsCached(t *testing.T) {
+	mnt, c := mountCountingFUSE(t, newOfflineTestFS(t))
+
+	const mem = "go4.org/mem@v0.0.0-20240501181205-ae6ca9944745"
+	const memDL = "cache/download/go4.org/mem/@v/"
+	for _, name := range []string{
+		".git",
+		"cache/.lock",
+		"cache/download/.DS_Store",
+		mem + "/go.work",
+		mem + "/no-such-file.go",
+		memDL + "v0.0.0-20240501181205-ae6ca9944745.zip.partial",
+	} {
+		p := filepath.Join(mnt, name)
+		for range 3 {
+			if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("Stat(%q) = %v; want ENOENT", name, err)
+			}
+		}
+		if n := c.lookupCount(filepath.Base(name)); n != 1 {
+			t.Errorf("LOOKUP requests for %q after 3 stats = %d; want 1", name, n)
+		}
 	}
 }

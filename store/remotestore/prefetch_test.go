@@ -9,6 +9,8 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -82,7 +84,7 @@ func newFakeStore(t *testing.T, files map[string]string) (*Store, *fakeServer, s
 	}
 	srv := httptest.NewServer(fs)
 	t.Cleanup(srv.Close)
-	s := &Store{BaseURL: srv.URL}
+	s := &Store{BaseURL: srv.URL, TempDir: t.TempDir()}
 	t.Cleanup(func() { s.Close() })
 	mh, err := s.GetZipRoot(t.Context(), fs.mv)
 	if err != nil {
@@ -149,8 +151,8 @@ func TestPrefetchClasses(t *testing.T) {
 	get("b.go")
 	wantGets("second read of b.go", "b.go")
 
-	if hits, fetches, evictions := s.PrefetchStats(); hits != 4 || fetches != 4 || evictions != 0 {
-		t.Errorf("PrefetchStats = %d hits, %d fetches, %d evictions; want 4, 4, 0", hits, fetches, evictions)
+	if hits, fetches, drops := s.PrefetchStats(); hits != 4 || fetches != 4 || drops != 0 {
+		t.Errorf("PrefetchStats = %d hits, %d fetches, %d drops; want 4, 4, 0", hits, fetches, drops)
 	}
 }
 
@@ -166,31 +168,97 @@ func TestPrefetchDisabled(t *testing.T) {
 	}
 }
 
-func TestPrefetchEviction(t *testing.T) {
+// TestPrefetchTempFiles tests that prefetched files are held in files in
+// the Store's temporary directory, however many there are, until GetFile
+// takes them, and that taking them deletes them.
+func TestPrefetchTempFiles(t *testing.T) {
 	files := map[string]string{"a.go": "a"}
 	for _, p := range []string{"b.go", "c.go", "d.go"} {
 		files[p] = strings.Repeat(p[:1], 100)
 	}
 	s, fs, mh := newFakeStore(t, files)
-	s.maxPrefetchedBytes = 250
-	s.PrefetchInFlight = 1 // so they're fetched, and evicted, in order
 	if _, err := s.GetFile(t.Context(), mh, "a.go"); err != nil {
 		t.Fatal(err)
 	}
 	s.prefetchWG.Wait()
 	fs.takeGets()
 
-	// Only the two newest of the three 100-byte files fit in 250 bytes.
-	for _, p := range []string{"b.go", "c.go", "d.go"} {
-		if _, err := s.GetFile(t.Context(), mh, p); err != nil {
+	tempFiles := func() []string {
+		t.Helper()
+		ents, err := os.ReadDir(s.tmpDir)
+		if err != nil {
 			t.Fatal(err)
 		}
+		var names []string
+		for _, e := range ents {
+			names = append(names, e.Name())
+		}
+		return names
+	}
+	if got := tempFiles(); len(got) != 3 {
+		t.Errorf("temporary files after prefetch = %q; want 3", got)
+	}
+	if s.prefetchedBytes != 300 {
+		t.Errorf("prefetchedBytes = %d; want 300", s.prefetchedBytes)
+	}
+
+	for _, p := range []string{"b.go", "c.go", "d.go"} {
+		got, err := s.GetFile(t.Context(), mh, p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != files[p] {
+			t.Errorf("GetFile(%q) = %q; want %q", p, got, files[p])
+		}
+	}
+	if got := fs.takeGets(); len(got) != 0 {
+		t.Errorf("server got %q for prefetched files; want nothing", got)
+	}
+	if got := tempFiles(); len(got) != 0 {
+		t.Errorf("temporary files after GetFiles = %q; want none", got)
+	}
+	if s.prefetchedBytes != 0 {
+		t.Errorf("prefetchedBytes = %d; want 0", s.prefetchedBytes)
+	}
+	if hits, fetches, drops := s.PrefetchStats(); hits != 3 || fetches != 3 || drops != 0 {
+		t.Errorf("PrefetchStats = %d hits, %d fetches, %d drops; want 3, 3, 0", hits, fetches, drops)
+	}
+
+	dir := s.tmpDir
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Errorf("after Close, Stat(temporary directory) = %v; want not exist", err)
+	}
+}
+
+// TestPrefetchTempDirFails tests that prefetched files are dropped if
+// they can't be stored, and that GetFile then fetches them itself.
+func TestPrefetchTempDirFails(t *testing.T) {
+	s, fs, mh := newFakeStore(t, map[string]string{"a.go": "a", "b.go": "b"})
+	notDir := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(notDir, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	s.TempDir = notDir // so making the temporary directory fails
+	if _, err := s.GetFile(t.Context(), mh, "a.go"); err != nil {
+		t.Fatal(err)
+	}
+	s.prefetchWG.Wait()
+	if _, _, drops := s.PrefetchStats(); drops != 1 {
+		t.Errorf("drops = %d; want 1", drops)
+	}
+	fs.takeGets()
+	got, err := s.GetFile(t.Context(), mh, "b.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "b" {
+		t.Errorf("GetFile(b.go) = %q; want %q", got, "b")
 	}
 	if got := fs.takeGets(); !slices.Equal(got, []string{"b.go"}) {
-		t.Errorf("server got %q after eviction; want just b.go", got)
-	}
-	if _, _, evictions := s.PrefetchStats(); evictions != 1 {
-		t.Errorf("evictions = %d; want 1", evictions)
+		t.Errorf("server got %q; want just b.go", got)
 	}
 }
 

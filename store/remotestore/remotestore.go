@@ -57,6 +57,13 @@ type Store struct {
 	// prefetch.go). Zero means a default; negative disables prefetching.
 	PrefetchInFlight int
 
+	// TempDir is the directory in which the Store makes its temporary
+	// directory, which holds prefetched files until GetFile asks for them.
+	// Their total size is bounded only by the space on its file system, so
+	// it should be on one with room for them, such as a large tmpfs. Empty
+	// means os.TempDir. Close removes the temporary directory.
+	TempDir string
+
 	// AttemptTimeout is the per-attempt timeout for HTTP requests to the remote
 	// store, so a hung replica fails over to another. Zero means a default
 	// (15s); negative disables per-attempt timeouts.
@@ -75,24 +82,23 @@ type Store struct {
 
 	sf singleflight.Group
 
-	prefetchWG        sync.WaitGroup // tracks prefetch goroutines, for tests
-	prefetchHits      atomic.Int64   // GetFile calls served by a prefetch
-	prefetchFetches   atomic.Int64   // files fetched by prefetches
-	prefetchEvictions atomic.Int64   // prefetched files dropped before use
+	prefetchWG      sync.WaitGroup // tracks prefetch goroutines, for tests
+	prefetchHits    atomic.Int64   // GetFile calls served by a prefetch
+	prefetchFetches atomic.Int64   // files fetched by prefetches
+	prefetchDrops   atomic.Int64   // prefetched files that couldn't be stored
+	prefetchSeq     atomic.Int64   // for naming prefetched files' temporary files
 
 	mu              sync.Mutex
 	defaultClient   *http.Client                             // lazy-created client when Client is nil
 	modmaps         map[store.ModuleVersion]*remoteModHandle // cached modmap per MV
 	meta            map[metaKey][]byte                       // cached .info, .mod and .ziphash files
-	tmpDir          string                                   // lazy-created temp dir for large files
+	tmpDir          string                                   // lazily made temporary directory; see TempDir
 	prefetched      map[fileKey]*prefetchEntry               // prefetches no GetFile has taken
-	prefetchedBytes int64                                    // sum of fetched prefetched files' sizes
-	prefetchOrder   []fileKey                                // fetched prefetches, oldest first
+	prefetchedBytes int64                                    // sum of stored prefetched files' sizes
 	prefetchSem     chan struct{}                            // limits prefetches in flight
 
-	// If non-zero, these override maxPrefetchedBytes,
-	// defaultPrefetchBudgetFiles, and defaultPrefetchBudgetBytes, for tests.
-	maxPrefetchedBytes  int64
+	// If non-zero, these override defaultPrefetchBudgetFiles and
+	// defaultPrefetchBudgetBytes, for tests.
 	prefetchBudgetFiles int
 	prefetchBudgetBytes int64
 }
@@ -118,9 +124,24 @@ func (s *Store) RegisterMetrics(reg *prometheus.Registry) {
 
 // PrefetchStats returns how many GetFile calls a prefetch served, how many
 // files prefetches fetched, and how many prefetched files were dropped
-// before any GetFile asked for them.
-func (s *Store) PrefetchStats() (hits, fetches, evictions int64) {
-	return s.prefetchHits.Load(), s.prefetchFetches.Load(), s.prefetchEvictions.Load()
+// because they couldn't be stored (as when the temporary directory's file
+// system is full).
+func (s *Store) PrefetchStats() (hits, fetches, drops int64) {
+	return s.prefetchHits.Load(), s.prefetchFetches.Load(), s.prefetchDrops.Load()
+}
+
+// tempDir returns the Store's temporary directory, making it if needed.
+func (s *Store) tempDir() (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.tmpDir == "" {
+		dir, err := os.MkdirTemp(s.TempDir, "gomodfs-remotestore-")
+		if err != nil {
+			return "", err
+		}
+		s.tmpDir = dir
+	}
+	return s.tmpDir, nil
 }
 
 // metaKey is the key of a cached metadata file: ext is "info", "mod" or

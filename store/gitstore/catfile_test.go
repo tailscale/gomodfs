@@ -123,6 +123,29 @@ func TestCatFileBatchFailsPendingWhenStartFails(t *testing.T) {
 	}
 }
 
+func TestGetObjectInvalidRev(t *testing.T) {
+	tests := []struct {
+		name string
+		rev  string
+	}{
+		{"newline", "HEAD\n" + missingHash},
+		{"carriage_return", "HEAD\r"},
+		{"nul", "HEAD\x00"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			d := newTestStorage(t, time.Minute)
+			_, err := d.getObject(t.Context(), tt.rev, anyType)
+			if !errors.Is(err, errInvalidRev) {
+				t.Fatalf("getObject error = %v; want errInvalidRev", err)
+			}
+			if got := catFileStarts(d); got != 0 {
+				t.Errorf("cat-file --batch started %d times; want 0", got)
+			}
+		})
+	}
+}
+
 func TestGetObjectMissingEndsSpan(t *testing.T) {
 	d := &Storage{
 		GitRepo: t.TempDir(),

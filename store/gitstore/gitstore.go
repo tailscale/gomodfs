@@ -76,6 +76,10 @@ func (d *Storage) CheckExists() error {
 
 var errMissing = errors.New("gitstore: missing object")
 
+// errInvalidRev is returned by getObject for a rev that can't be sent to
+// git cat-file --batch, which takes one rev per line.
+var errInvalidRev = errors.New("gitstore: invalid object rev")
+
 type objRequest struct {
 	rev  string           // a git ref or hash
 	stop bool             // whether this is a stop command
@@ -96,8 +100,14 @@ const anyType = "_anytype_"
 //
 // If wantType is [anyType], it doesn't validate the type of the object.
 //
-// err is errMissing if the object is not found.
+// err is errMissing if the object is not found, or errInvalidRev if rev
+// contains a newline, carriage return, or NUL.
 func (d *Storage) getObject(ctx context.Context, rev, wantType string) (object, error) {
+	// Requests are newline-delimited, so a line break in rev would be a
+	// second request whose response the next request would read.
+	if strings.ContainsAny(rev, "\r\n\x00") {
+		return object{}, fmt.Errorf("%w: %q", errInvalidRev, rev)
+	}
 	req := objRequest{
 		rev: rev,
 		res: make(chan objResponse, 1),
